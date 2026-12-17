@@ -1,0 +1,103 @@
+name: Linux
+
+on:
+  push:
+    branches: [main, 'claude/**']
+    paths: ['linux/**', '.github/workflows/linux.yml']
+  pull_request:
+    paths: ['linux/**', '.github/workflows/linux.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+# The app needs GTK 4.14 and libadwaita 1.6 or newer, which Ubuntu 24.04 does not ship, so both
+# jobs run in an Arch Linux container on the Ubuntu runner.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  PACKAGES: base-devel git rust gtk4 gtk4-layer-shell libadwaita alsa-lib pkgconf
+
+jobs:
+  core:
+    name: Format, lint and tests
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: linux
+    steps:
+      - name: Install the toolchain and libraries
+        working-directory: /
+        run: pacman -Syu --noconfirm --needed $PACKAGES
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the formatting
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run the tests
+        run: cargo test --workspace
+
+  desktop:
+    name: Build and desktop checks on Sway
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: linux
+    steps:
+      - name: Install the toolchain, libraries and a headless desktop
+        working-directory: /
+        run: >-
+          pacman -Syu --noconfirm --needed $PACKAGES
+          sway grim wtype wl-clipboard at-spi2-core gnome-keyring dbus mpv ttf-dejavu
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build with checks
+        run: cargo build -p airglide-app
+      - name: Run the built-in desktop checks on a headless Sway
+        run: |
+          # Arch gives these file capabilities a container may not grant, which stops them at start.
+          for binary in sway gnome-keyring-daemon; do setcap -r "$(command -v "$binary")" 2>/dev/null || true; done
+          # The desktop runs as a user of its own: the keyring refuses to run as root in a container.
+          useradd -m checks
+          mkdir -p artifacts
+          chown checks artifacts
+          runuser -u checks -- env HOME=/home/checks bash --noprofile --norc -eo pipefail <<'EOF'
+          # Software rendering and no input devices; nothing but the checks runs on it.
+          export XDG_RUNTIME_DIR=/tmp/checks-runtime XDG_CURRENT_DESKTOP=sway XDG_SESSION_TYPE=wayland
+          mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          printf '%s\n' 'output HEADLESS-1 resolution 1920x1080' 'default_border none' 'xwayland disable' >/tmp/checks-sway.conf
+          WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+            sway -c /tmp/checks-sway.conf >artifacts/sway.log 2>&1 &
+          for _ in $(seq 100); do
+            SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock 2>/dev/null | head -n1 || true)
+            WAYLAND_DISPLAY=$(cd "$XDG_RUNTIME_DIR" && ls wayland-* 2>/dev/null | grep -v lock | head -n1 || true)
+            [ -n "$SWAYSOCK" ] && [ -n "$WAYLAND_DISPLAY" ] && break
+            sleep 0.1
+          done
+          export SWAYSOCK WAYLAND_DISPLAY
+          swaymsg -t get_outputs >/dev/null || { cat artifacts/sway.log; exit 1; }
+          # Without input devices the seat has a keyboard only while a virtual one exists, so one stays.
+          wtype -s 3600000 &
+          # Twice, on a private D-Bus session with its own keyring and accessibility bus, then one
+          # timed cold start whose log holds CI-runner numbers.
+          ./desktop-checks.sh target/debug/airglide artifacts
+          EOF
+      - name: Keep the check report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-checks
+          path: |
+            linux/artifacts/**
+          if-no-files-found: ignore

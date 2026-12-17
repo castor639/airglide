@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Airglide</title>
+  <desc>Airglide GlideMark application icon</desc>
+  <defs>
+    <!-- Sleek dark translucent rounded badge background -->
+    <linearGradient id="badge-bg" x1="0.12" y1="0.04" x2="0.88" y2="0.96">
+      <stop offset="0%" stop-color="#1e2a42" stop-opacity="0.96"/>
+      <stop offset="52%" stop-color="#111827" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#090d16" stop-opacity="0.99"/>
+    </linearGradient>
+
+    <!-- Atmospheric cyan top-left glass sheen matching Airglide #5cd6ff accent -->
+    <radialGradient id="cyan-aura" cx="0.28" cy="0.20" r="0.72">
+      <stop offset="0%" stop-color="#5cd6ff" stop-opacity="0.28"/>
+      <stop offset="48%" stop-color="#38bdf8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0e1729" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Bottom subtle frost highlight -->
+    <radialGradient id="bottom-glow" cx="0.76" cy="0.84" r="0.58">
+      <stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#090d16" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Specular frosted glass inner rim -->
+    <linearGradient id="rim-stroke" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.42"/>
+      <stop offset="40%" stop-color="#bae6fd" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#5cd6ff" stop-opacity="0.28"/>
+    </linearGradient>
+
+    <!-- Subtle top glass reflection sweep -->
+    <linearGradient id="top-sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.14"/>
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Crisp luminous GlideMark wing fill -->
+    <linearGradient id="wing-left" x1="0.2" y1="0.1" x2="0.8" y2="0.95">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="65%" stop-color="#eef6ff"/>
+      <stop offset="100%" stop-color="#cfe9ff"/>
+    </linearGradient>
+
+    <linearGradient id="wing-right" x1="0.2" y1="0.05" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#e0f4ff"/>
+      <stop offset="100%" stop-color="#8ae2ff"/>
+    </linearGradient>
+
+    <!-- Soft drop shadow behind badge and emblem -->
+    <filter id="badge-shadow" x="-8%" y="-6%" width="116%" height="118%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#020617" flood-opacity="0.42"/>
+    </filter>
+    <filter id="mark-shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="7" stdDeviation="8" flood-color="#020617" flood-opacity="0.50"/>
+    </filter>
+
+    <clipPath id="badge-clip">
+      <rect x="28" y="28" width="456" height="456" rx="110" ry="110"/>
+    </clipPath>
+  </defs>
+
+  <!-- Rounded squircle badge -->
+  <g filter="url(#badge-shadow)">
+    <rect x="28" y="28" width="456" height="456" rx="110" ry="110" fill="url(#badge-bg)"/>
+  </g>
+
+  <!-- Atmospheric glows & specular sheen clipped to badge -->
+  <g clip-path="url(#badge-clip)">
+    <rect x="28" y="28" width="456" height="456" fill="url(#cyan-aura)"/>
+    <rect x="28" y="28" width="456" height="456" fill="url(#bottom-glow)"/>
+    <ellipse cx="256" cy="96" rx="230" ry="118" fill="url(#top-sheen)"/>
+    <!-- Subtle ambient orbital ring cue -->
+    <circle cx="256" cy="256" r="186" fill="none" stroke="#5cd6ff" stroke-opacity="0.11" stroke-width="2.5"/>
+  </g>
+
+  <!-- Crisp frosted glass rim -->
+  <rect x="29.5" y="29.5" width="453" height="453" rx="108.5" ry="108.5"
+        fill="none" stroke="url(#rim-stroke)" stroke-width="3"/>
+
+  <!-- Exact dual-wing GlideMark geometry from glide_mark.rs -->
+  <g filter="url(#mark-shadow)">
+    <!-- Left wing -->
+    <path d="M 261.67 139.20 C 283.05 134.34 302.49 153.78 298.93 179.70 C 292.77 227.33 232.88 238.67 205.99 273.66 C 179.10 308.65 219.55 397.43 154.10 400.02 C 126.56 401.64 105.18 380.58 109.39 352.71 C 117.17 302.82 160.63 294.72 187.20 260.70 C 213.76 226.68 196.22 154.10 261.67 139.20 Z"
+          fill="url(#wing-left)"
+          stroke="#ffffff"
+          stroke-opacity="0.35"
+          stroke-width="2"
+          stroke-linejoin="round"/>
+    <!-- Right wing -->
+    <path d="M 366.00 115.22 C 387.38 110.36 406.82 129.80 403.26 155.72 C 397.10 203.35 344.89 214.69 318.00 249.68 C 291.11 284.67 323.88 373.45 258.43 376.04 C 230.89 377.66 209.51 356.60 213.72 328.74 C 221.49 278.84 272.64 270.74 299.21 236.72 C 325.78 202.70 300.55 130.13 366.00 115.22 Z"
+          fill="url(#wing-right)"
+          stroke="#ffffff"
+          stroke-opacity="0.45"
+          stroke-width="2"
+          stroke-linejoin="round"/>
+  </g>
+</svg>

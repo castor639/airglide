@@ -1,0 +1,31 @@
+[package]
+name = "airglide-ui"
+description = "Airglide GTK4 user interface: layer-shell overlays, command panel, coaching canvas, side desk, settings, rules and tray."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+airglide-core.workspace = true
+gtk4.workspace = true
+gdk4.workspace = true
+gdk4-wayland.workspace = true
+gdk4-x11.workspace = true
+gtk4-layer-shell.workspace = true
+libadwaita.workspace = true
+cairo-rs.workspace = true
+pango.workspace = true
+pangocairo.workspace = true
+glib.workspace = true
+ksni.workspace = true
+async-channel.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+x11rb.workspace = true
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+

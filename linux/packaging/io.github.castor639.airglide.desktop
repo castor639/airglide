@@ -1,0 +1,21 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=Airglide
+GenericName=Desktop Assistant
+Comment=Talk or type, and it points at things on your screen and works in your apps
+Exec=airglide
+Icon=io.github.castor639.airglide
+Terminal=false
+StartupNotify=false
+Categories=Utility;Accessibility;
+Keywords=assistant;voice;
+Actions=Toggle;Demo;
+
+[Desktop Action Toggle]
+Name=Show or Fold the Command Bar
+Exec=airglide --toggle-command
+
+[Desktop Action Demo]
+Name=Play the Offline Preview
+Exec=airglide --demo

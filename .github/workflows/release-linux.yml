@@ -1,0 +1,164 @@
+name: Release Linux
+
+on:
+  push:
+    tags: ['linux-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to publish, such as linux-v0.1.0, created at this run's commit if it does not exist yet. Leave it empty to only build the tarball and print its SHA-256, publishing nothing.
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-linux
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Two machines build the tarball in Debian 13 with the sources and Cargo in different folders.
+    # The tarballs must be the same, byte for byte, which is what lets anyone check a release by building it.
+    name: Build the tarball on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            path: airglide
+            cargo: /root/.cargo
+            rustup: /root/.rustup
+          - os: ubuntu-22.04
+            path: another/folder
+            cargo: /opt/elsewhere/cargo
+            rustup: /opt/elsewhere/rustup
+    runs-on: ${{ matrix.os }}
+    container: debian:trixie
+    timeout-minutes: 60
+    env:
+      CARGO_HOME: ${{ matrix.cargo }}
+      RUSTUP_HOME: ${{ matrix.rustup }}
+    steps:
+      # git first, so the checkout is a repository and release.sh can read the last commit's date.
+      - name: Install the build packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential cmake pkg-config \
+            libgtk-4-dev libadwaita-1-dev libgtk4-layer-shell-dev libasound2-dev libdbus-1-dev
+          git config --global --add safe.directory '*'
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: ${{ matrix.path }}
+      - name: Install rustup
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      # release.sh builds with --locked --release and writes the tarball, its file list and its SHA-256.
+      - name: Build the tarball
+        working-directory: ${{ matrix.path }}/linux
+        run: |
+          rustup toolchain install  # the one linux/rust-toolchain.toml names
+          ./release.sh
+      - name: Keep the SHA-256 and the list of files
+        uses: actions/upload-artifact@v4
+        with:
+          name: sums-${{ matrix.os }}
+          path: |
+            ${{ matrix.path }}/linux/release/SHA256SUMS-linux.txt
+            ${{ matrix.path }}/linux/release/Airglide-Linux-x86_64-files.txt
+          if-no-files-found: error
+          retention-days: 14
+      - name: Keep the tarball for publishing
+        if: matrix.os == 'ubuntu-24.04' && (github.event_name == 'push' || inputs.tag != '')
+        uses: actions/upload-artifact@v4
+        with:
+          name: tarball
+          path: ${{ matrix.path }}/linux/release/Airglide-Linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  compare:
+    name: Compare the two builds
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sums-*
+      - name: Compare
+        run: |
+          cat sums-ubuntu-24.04/SHA256SUMS-linux.txt sums-ubuntu-22.04/SHA256SUMS-linux.txt
+          if ! cmp -s sums-ubuntu-24.04/SHA256SUMS-linux.txt sums-ubuntu-22.04/SHA256SUMS-linux.txt; then
+            echo "::error::The two builds gave different tarballs. The files that differ:"
+            diff sums-ubuntu-24.04/Airglide-Linux-x86_64-files.txt sums-ubuntu-22.04/Airglide-Linux-x86_64-files.txt || true
+            exit 1
+          fi
+          {
+            echo "Both builds gave the same Airglide-Linux-x86_64.tar.gz."
+            echo
+            echo '```'
+            cat sums-ubuntu-24.04/SHA256SUMS-linux.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish the release
+    needs: compare
+    if: github.event_name == 'push' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the tag
+        run: |
+          case "$TAG" in linux-v*) ;; *) echo "::error::$TAG is not a linux-v tag."; exit 1 ;; esac
+          tagged=$(git ls-remote --tags origin | awk -v t="refs/tags/$TAG" '$2 == t "^{}" { p = $1 } $2 == t { r = $1 } END { print (p ? p : r) }')
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG already points at $tagged, not at $GITHUB_SHA. Run this from the tag's commit."
+            exit 1
+          fi
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' linux/Cargo.toml | head -n 1)
+          if [ "${TAG#linux-v}" != "$version" ]; then
+            echo "::warning::$TAG does not match the app's version $version in linux/Cargo.toml."
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: tarball
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: sums-ubuntu-24.04
+          path: release
+      - name: Check the tarball against its SHA-256 and the release notes
+        working-directory: release
+        run: |
+          sha256sum -c SHA256SUMS-linux.txt
+          hash=$(cut -d ' ' -f 1 SHA256SUMS-linux.txt)
+          notes=../.github/release-notes/$TAG.md
+          # The notes name the tarball that was tested, so a tarball with another SHA-256 is not that tarball.
+          if [ -f "$notes" ] && ! grep -q "$hash" "$notes"; then
+            echo "::error::$notes does not give this tarball's SHA-256, $hash."
+            exit 1
+          fi
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=(release/Airglide-Linux-x86_64.tar.gz release/SHA256SUMS-linux.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            notes=.github/release-notes/$TAG.md
+            if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
+            gh release create "$TAG" "${assets[@]}" --target "$GITHUB_SHA" --latest=false --title "airglide for linux ${TAG#linux-v}" "$@"
+          fi
