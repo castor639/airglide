@@ -1,6 +1,21 @@
-# airglide
+# Airglide for Linux
 
-airglide is an open-source version of skydive, the desktop assistant chatgpt launched. it is a native mac app that lives in the menu bar. you talk or type, and it answers out loud, points at things on your screen and works in your apps. you pick the model: a cloud one, a local one or your own endpoint.
+Airglide is a desktop assistant you can talk or type to. This fork adds a native GTK 3 app for Linux with local tools, model chat, screen sharing, and reviewed desktop actions. It runs on X11 and Wayland. It shares the C# core with the Windows app.
+
+**[Linux installation, dependencies, voice setup and desktop permissions](Linux/README.md)**
+
+To build from source on Linux, install the .NET 10 SDK and the desktop dependencies in the guide, then run these commands from the repository root.
+
+```sh
+sh Linux/build.sh
+./dist/airglide-linux-x64/airglide --demo
+```
+
+Use the directory ending in `linux-arm64` on ARM64. Alpine builds use `linux-musl-x64` or `linux-musl-arm64`. The packaged app includes its .NET runtime. The Linux workflow builds all four archives and exercises the x86-64 packages across seven distributions.
+
+## Original Mac and Windows project
+
+The following clips and download links are from [upstream Airglide](https://github.com/castor639/airglide). The Linux app has its own interface and [feature coverage](Linux/README.md#desktop-support).
 
 site: [getairglide.pages.dev](https://getairglide.pages.dev)
 
@@ -102,7 +117,7 @@ ask while airglide is busy and the request waits its turn on the same assistant.
 
 [Airglide-Windows.zip](https://github.com/castor639/airglide/releases/download/windows-v0.1.0/Airglide-Windows.zip) for x64 windows 10 (2004 or later) and windows 11. the build is unsigned, so windows smartscreen warns you the first time: more info, run anyway.
 
-## build
+## Mac build
 
 you need macos 14 or later and xcode 16 or newer. the package has no third-party dependencies.
 

@@ -1,0 +1,58 @@
+#!/usr/bin/python3 -I
+import argparse
+import os
+from pathlib import Path
+import sys
+
+os.umask(0o077)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import engine
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Airglide for Linux")
+    parser.add_argument("--demo", action="store_true", help="open an offline example")
+    parser.add_argument("--check", action="store_true", help="exercise the GTK window and worker, then exit")
+    args = parser.parse_args()
+    try:
+        import ui
+        from gi.repository import Gtk, GLib
+    except (ImportError, ValueError) as exc:
+        sys.exit(f"Install Python 3, PyGObject and GTK 3 introspection data. {exc}")
+    if not Gtk.init_check()[0]:
+        sys.exit("Airglide needs a Wayland or X11 desktop session.")
+    os.environ.setdefault("AIRGLIDE_OUTPUT", str(Path(
+        GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or Path.home() / "Downloads") / "Airglide"))
+    GLib.set_application_name("Airglide")
+    GLib.set_prgname("airglide")
+    app = Gtk.Application(application_id="io.github.neuralProcessor314.Airglide" if not args.check else None)
+    status = 1
+
+    def activate(app):
+        nonlocal status
+        if app.get_windows():
+            app.get_windows()[0].present()
+            return
+        try:
+            window = ui.Assistant(app)
+            if args.check:
+                result = window.worker.call("local", words="calculate 8*7")
+                if result["message"] != "8*7 = 56":
+                    raise RuntimeError("Unexpected offline result")
+                window.show_answer(result)
+                print("Airglide OK", "Wayland" if window.desktop.wayland else "X11")
+                GLib.idle_add(window.close)
+            elif args.demo:
+                window.entry.set_text("bar chart titled Visits with Mon 12, Tue 28, Wed 19, Thu 34")
+                GLib.idle_add(window.submit)
+            status = 0
+        except Exception as exc:
+            print(f"Airglide failed to start: {exc}", file=sys.stderr)
+            app.quit()
+
+    app.connect("activate", activate)
+    return app.run([sys.argv[0]]) or status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
