@@ -71,7 +71,6 @@ class GuidanceOverlay(Gtk.Window):
         self.set_focus_on_map(False)
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
-        setup_rgba(self)
         self.flights = []
         self.outline = None
         self.outline_timer = None
@@ -102,7 +101,8 @@ class GuidanceOverlay(Gtk.Window):
         return False
 
     def _sync(self):
-        if HAS_CAIRO and (self.flights or self.outline):
+        # Without a compositor this window would hide the whole screen instead of drawing over it.
+        if HAS_CAIRO and (self.flights or self.outline) and setup_rgba(self):
             self.move(self.bounds[0], self.bounds[1])
             self.resize(self.bounds[2], self.bounds[3])
             self.show_all()
@@ -287,7 +287,7 @@ class CoachingOverlay:
         box.show_all()
 
     def _update_shapes(self, shapes):
-        if not shapes or not HAS_CAIRO:
+        if not shapes or not HAS_CAIRO or not Gdk.Screen.get_default().is_composited():
             if self.draw_window:
                 self.draw_window.hide()
             return

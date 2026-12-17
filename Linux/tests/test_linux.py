@@ -18,6 +18,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import GdkPixbuf, GLib, Gtk
 
+import overlays
 import portal
 import shell
 import ui
@@ -321,6 +322,14 @@ class LinuxTests(unittest.TestCase):
             remote.devices = 0
             with self.assertRaises(RuntimeError):
                 remote.pointer_event("down", 0, 0, 800, 600)
+
+    def test_pointer_never_covers_a_desktop_without_a_compositor(self):
+        overlay = overlays.GuidanceOverlay()
+        self.addCleanup(overlay.destroy)
+        if overlay.get_screen().is_composited():
+            self.skipTest("This display has a compositor")
+        overlay.set_flights([{"x": 0.5, "y": 0.5, "callout": "Save"}])
+        self.assertFalse(overlay.get_visible())
 
     def test_gtk_floating_bar(self):
         app = Gtk.Application()
