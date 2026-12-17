@@ -1,403 +1,974 @@
-"""GTK stays on the main thread. Only the private worker and keyring run off it."""
-import base64
+"""GTK 3 desktop shell for Airglide: floating assistant bars, review panels, tray menu and window orchestration."""
+import math
 import os
 from pathlib import Path
-import subprocess
-import threading
-from urllib.parse import urlsplit
+import sys
+import time
+
+try:
+    import cairo
+    HAS_CAIRO = True
+except ImportError:
+    cairo = None
+    HAS_CAIRO = False
 
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
-import audio
-import dialogs
-import engine
-from desktop import Desktop, marked, scaled
+import overlays
+import shell
+import windows
+
+BAR_CSS = b"""
+.airglide-pill {
+    background-color: rgba(250, 252, 255, 0.95);
+    border: 1px solid rgba(20, 34, 54, 0.16);
+    border-radius: 16px;
+    padding: 4px 8px;
+    color: #171A20;
+}
+.airglide-status {
+    background-color: rgba(246, 248, 252, 0.94);
+    border: 1px solid rgba(20, 34, 54, 0.12);
+    border-radius: 14px;
+    padding: 4px 10px;
+    color: #28303C;
+}
+.airglide-review {
+    background-color: #FFFFFF;
+    border: 1px solid rgba(20, 34, 54, 0.18);
+    border-radius: 16px;
+    padding: 14px;
+    color: #171A20;
+}
+.airglide-reply {
+    border: 1px solid rgba(20, 34, 54, 0.12);
+    border-radius: 14px;
+    padding: 10px 14px;
+}
+.airglide-entry {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    font-size: 15px;
+    color: #171A20;
+}
+.airglide-icon-btn {
+    border-radius: 10px;
+    padding: 4px 8px;
+}
+.airglide-allow-btn {
+    background-color: #15171C;
+    color: #FFFFFF;
+    border-radius: 10px;
+    padding: 6px 12px;
+}
+"""
 
 
-def delay(ms):
-    loop = GLib.MainLoop()
-    GLib.timeout_add(ms, loop.quit)
-    loop.run()
+def install_css():
+    provider = Gtk.CssProvider()
+    provider.load_from_data(BAR_CSS)
+    screen = Gdk.Screen.get_default()
+    if screen:
+        Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
 
-def off_thread(fn):
-    loop = GLib.MainLoop()
-    results = []
+class MarkWidget(Gtk.Box):
+    """The Airglide two-stroke mark, using Cairo when available or the packaged SVG otherwise."""
 
-    def run():
-        try:
-            results.append(fn())
-        except Exception as exc:
-            results.append(exc)
-        finally:
-            GLib.idle_add(loop.quit)
-
-    threading.Thread(target=run, daemon=True).start()
-    loop.run()
-    if isinstance(results[0], Exception):
-        raise results[0]
-    return results[0]
-
-
-def encode(data):
-    return base64.b64encode(data).decode("ascii")
-
-
-def button(title, fn, tip=None):
-    widget = Gtk.Button(label=title)
-    widget.connect("clicked", lambda _: fn())
-    if tip:
-        widget.set_tooltip_text(tip)
-    return widget
-
-
-def open_file(path):
-    Gio.AppInfo.launch_default_for_uri(Path(path).as_uri(), None)
-
-
-class Assistant(Gtk.ApplicationWindow):
-    def __init__(self, app):
-        super().__init__(application=app, title="Airglide", default_width=560, default_height=440)
-        self.desktop = Desktop()
-        self.worker = engine.Engine()
-        self.settings = engine.load()
-        self.key = ""
-        self.history = []
-        self.busy = self.cancelled = self.closing = False
-        self.recording = self.speaker = self.last = None
-        self.connect("delete-event", self.on_close)
-        self.connect("key-press-event", self.on_key)
-        self.set_icon_from_file(str(engine.BASE / "airglide.svg"))
-        self.header = Gtk.HeaderBar(title="Airglide", show_close_button=True)
-        self.set_titlebar(self.header)
-        self.options = button("Settings", self.configure)
-        self.header.pack_end(self.options)
-        self.clear = button("New", self.reset, "Clear this conversation and its working state")
-        self.header.pack_start(self.clear)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=14)
-        self.add(box)
-        self.scroll = Gtk.ScrolledWindow()
-        self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.feed = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=4)
-        self.scroll.add(self.feed)
-        self.feed.connect("size-allocate", self.scroll_end)
-        box.pack_start(self.scroll, True, True, 0)
-        row = Gtk.Box(spacing=6)
-        self.entry = Gtk.Entry(placeholder_text="Ask Airglide or type help", max_length=16000)
-        self.entry.connect("activate", lambda _: self.submit())
-        row.pack_start(self.entry, True, True, 0)
-        self.send = button("Ask", self.submit)
-        self.send.get_style_context().add_class("suggested-action")
-        row.pack_end(self.send, False, False, 0)
-        self.mic = button("Talk", self.record, "Start or finish a local voice request")
-        row.pack_end(self.mic, False, False, 0)
-        box.pack_start(row, False, False, 0)
-        foot = Gtk.Box(spacing=10)
-        self.share = Gtk.CheckButton(label="Share screen")
-        self.share.set_tooltip_text("Preview each screenshot before sending it for this request")
-        foot.pack_start(self.share, False, False, 0)
-        self.table = button("Chart clipboard", lambda: self.submit(table=True), "Read a copied table locally")
-        foot.pack_start(self.table, False, False, 0)
-        self.status = dialogs.label("")
-        foot.pack_start(self.status, True, True, 0)
-        self.stop = button("Stop", self.cancel)
-        foot.pack_end(self.stop, False, False, 0)
-        box.pack_start(foot, False, False, 0)
-        self.welcome()
-        self.entry.grab_focus()
-        self.show_all()
-        self.idle()
-
-    def scroll_end(self, *_):
-        adj = self.scroll.get_vadjustment()
-        adj.set_value(max(0, adj.get_upper() - adj.get_page_size()))
-
-    def welcome(self):
-        self.line("Ready on Linux", "Try “calculate 24*7” or “draw a clock”. Use Settings for a local or cloud model.")
-
-    def line(self, who, text, style=None, image=None, file=None):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
-        caption = dialogs.label(who)
-        caption.get_style_context().add_class("dim-label")
-        box.add(caption)
-        body = dialogs.label(text, 64)
-        body.set_selectable(True)
-        if style:
-            rules = ["padding: 12px", "border-radius: 12px",
-                     f"color: {style['color']}", f"background-color: {style['background']}",
-                     f"font-size: {style['size'] * 100:.0f}%"]
-            if style.get("bold"):
-                rules.append("font-weight: bold")
-            if style.get("italic"):
-                rules.append("font-style: italic")
-            if style.get("underline"):
-                rules.append("text-decoration: underline")
-            css = Gtk.CssProvider()
-            css.load_from_data(("label {" + ";".join(rules) + ";}").encode())
-            body.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-        box.add(body)
-        if image:
-            box.add(Gtk.Image.new_from_pixbuf(scaled(image, (470, 300))))
-        if file:
-            link = button("Open " + Path(file).name, lambda: self.reveal(file))
-            link.set_halign(Gtk.Align.START)
-            box.add(link)
-        self.feed.pack_start(box, False, False, 0)
-        box.show_all()
-        return box
-
-    def reveal(self, path):
-        try:
-            open_file(path)
-        except GLib.Error as exc:
-            dialogs.error(self, exc)
-
-    def reset(self):
-        self.silence()
-        self.worker.stop()
-        self.history.clear()
-        self.last = None
-        for child in self.feed.get_children():
-            child.destroy()
-        self.welcome()
-        self.idle()
-
-    def configure(self):
-        result = dialogs.settings(self, self.settings, self.worker)
-        if result:
-            self.settings, new_key, keep = result
-            self.key = new_key or (self.key if keep else "")
-            self.history.clear()
-            self.idle()
-
-    def active(self, status):
-        self.busy = True
-        self.cancelled = False
-        for widget in (self.entry, self.options, self.clear, self.share, self.table, self.send, self.mic):
-            widget.set_sensitive(False)
-        self.status.set_text(status)
-        self.stop.set_sensitive(True)
-
-    def idle(self):
+    def __init__(self, size=62):
+        super().__init__()
+        self.side = size
+        self.level = 0.0
         self.busy = False
-        self.header.set_subtitle(self.settings["model"] or self.settings["kind"])
-        for widget in (self.entry, self.options, self.clear, self.share, self.table, self.send, self.mic):
-            widget.set_sensitive(True)
-        self.status.set_text("Wayland" if self.desktop.wayland else "X11")
-        self.stop.set_sensitive(self.speaker is not None)
-        self.entry.grab_focus()
-
-    def silence(self):
-        if self.speaker:
-            if self.speaker.poll() is None:
-                self.speaker.terminate()
-            self.speaker.wait()
-            self.speaker = None
-
-    def cancel(self):
-        self.cancelled = True
-        self.silence()
-        if self.recording:
-            try:
-                self.recording.finish()
-            except RuntimeError:
-                pass
-            self.recording = None
-            self.mic.set_label("Talk")
-            self.idle()
-        elif self.busy:
-            self.worker.stop()
-            self.worker = engine.Engine()
-            self.history.clear()
-        self.stop.set_sensitive(False)
-
-    def on_close(self, *_):
-        self.closing = True
-        self.cancel()
-        self.desktop.close()
-        self.worker.stop()
-        if self.busy:
-            self.hide()
-            return True
-        return False
-
-    def on_key(self, _window, key):
-        if key.keyval == Gdk.KEY_Escape:
-            self.cancel()
-            return True
-        return False
-
-    def record(self):
-        try:
-            if not self.recording:
-                if not Path(self.settings["whisper"]).is_file():
-                    raise RuntimeError("Choose a whisper.cpp model in Settings before recording.")
-                self.silence()
-                recording = self.recording = audio.Recorder()
-                self.active("Listening…")
-                self.mic.set_label("Finish")
-                self.mic.set_sensitive(True)
-
-                def check():
-                    if self.recording is not recording:
-                        return False
-                    if not recording.reader.is_alive():
-                        self.record()
-                        return False
-                    return True
-
-                GLib.timeout_add(200, check)
-                return
-            recording, self.recording = self.recording, None
-            self.mic.set_label("Talk")
-            self.mic.set_sensitive(False)
-            data = recording.finish()
-            self.status.set_text("Transcribing…")
-            text = self.call("transcribe", model=self.settings["whisper"], language=self.settings["language"],
-                             audio=encode(data))["transcript"]
-            if not text:
-                raise RuntimeError("No speech detected.")
-            self.idle()
-            self.entry.set_text(text)
-            self.submit()
-        except Exception as exc:
-            self.failed(exc)
-
-    def call(self, op, **data):
-        worker = self.worker
-        result = off_thread(lambda: worker.call(op, **data))
-        if self.cancelled:
-            raise RuntimeError("Stopped.")
-        return result
-
-    def failed(self, exc):
-        self.desktop.close()
-        if self.closing:
-            self.destroy()
-            return
-        self.present()
-        self.line("Airglide", "Stopped." if self.cancelled else str(exc))
-        self.idle()
-
-    def submit(self, table=False):
-        if self.busy:
-            return
-        self.silence()
-        words = self.entry.get_text().strip()
-        if table:
-            words = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text() or ""
-            if not words or len(words) > 16000:
-                self.line("Airglide", "Copy a short table with a label and number in each row first.")
-                return
-        elif not words:
-            return
+        self.listening = False
+        self.hovered = False
+        self.phase = 0.0
+        self.set_size_request(size, size)
+        if HAS_CAIRO:
+            self.canvas = Gtk.DrawingArea()
+            self.canvas.set_size_request(size, size)
+            self.canvas.connect("draw", self.on_draw)
+            self.pack_start(self.canvas, True, True, 0)
         else:
-            self.entry.set_text("")
-        self.active("Working…")
-        self.line("You", "Chart clipboard" if table else words)
-        share = self.share.get_active()
-        self.share.set_active(False)
-        try:
-            packet = self.call("table" if table else "local", words=words)
-            if packet.get("needsModel"):
-                packet = self.ask(words, share)
-                if packet.get("message"):
-                    self.history.extend([words, packet["message"]])
-                    self.history = self.history[-12:]
-            elif "input" in packet:
-                self.act(packet, None)
-                packet = {"message": "Action performed."}
+            self.canvas = None
+            icon = shell.BASE / "airglide.svg"
+            if icon.is_file():
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(icon), size - 8, size - 8, True)
+                self.pack_start(Gtk.Image.new_from_pixbuf(pixbuf), True, True, 0)
+            else:
+                self.pack_start(Gtk.Label(label="Airglide"), True, True, 0)
+
+    def set_visual_state(self, busy, listening, level=None):
+        self.busy = busy
+        self.listening = listening
+        if level is not None:
+            self.level = max(0.0, min(1.0, float(level)))
+        if self.canvas:
+            self.canvas.queue_draw()
+
+    def queue_draw(self):
+        if self.canvas:
+            self.canvas.queue_draw()
+        else:
+            super().queue_draw()
+
+    def on_draw(self, widget, cr):
+        if not HAS_CAIRO:
+            return False
+        alloc = widget.get_allocation()
+        w, h = alloc.width, alloc.height
+        cx, cy = w / 2.0, h / 2.0
+        scale = (min(w, h) / 62.0) * (1.06 if self.hovered else 1.0)
+        cr.save()
+        cr.translate(cx, cy)
+        cr.scale(scale, scale)
+
+        # Soft halo when listening or busy
+        if self.listening or self.busy:
+            radius = 25.0 + 5.0 * self.level
+            if self.listening:
+                cr.set_source_rgba(0.22, 0.85, 0.72, 0.22 + 0.25 * self.level)
+            else:
+                cr.set_source_rgba(0.22, 0.75, 0.90, 0.22)
+            cr.arc(0, 0, radius, 0, 2 * math.pi)
+            cr.fill()
+
+        # Two crisp curved Airglide strokes with light contrast outline
+        bend = 4.0 * self.level if self.listening else (2.0 * math.sin(self.phase) if self.busy else 0.0)
+        for stroke_w, rgba in ((10.5, (1.0, 1.0, 1.0, 0.92)), (6.5, (0.08, 0.13, 0.21, 0.96))):
+            cr.set_line_width(stroke_w)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.set_source_rgba(*rgba)
+            # Left stroke
+            cr.move_to(-12.0, -17.0)
+            cr.curve_to(-16.0 - bend, -4.0, -14.0 - bend, 6.0, -8.0, 17.0)
+            cr.stroke()
+            # Right stroke
+            cr.move_to(11.0, -17.0)
+            cr.curve_to(15.0 + bend, -4.0, 13.0 + bend, 6.0, 7.0, 17.0)
+            cr.stroke()
+        cr.restore()
+        return False
+
+
+class AssistantBar(Gtk.Window):
+    """One floating assistant bar: mark, expandable composer, status, reply bubble, and review card."""
+
+    def __init__(self, app_ctrl, worker_id, is_primary):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.ctrl = app_ctrl
+        self.worker_id = worker_id
+        self.is_primary = is_primary
+        self.syncing = False
+        self.expanded = False
+        self.busy = False
+        self.review_id = None
+        self.review_ready_at = 0.0
+        self.review_timer = None
+        self.drag_start = None
+        self.docked_pos = None
+        self.last_state = None
+
+        self.set_title("Airglide")
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_resizable(False)
+        if HAS_CAIRO:
+            overlays.setup_rgba(self)
+            self.connect("draw", self._draw_transparent)
+        self.connect("key-press-event", self._on_key)
+        self.connect("enter-notify-event", self._on_enter)
+        self.connect("leave-notify-event", self._on_leave)
+        self.connect("delete-event", self._on_delete)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        root.set_margin_top(4)
+        root.set_margin_bottom(6)
+        root.set_margin_start(8)
+        root.set_margin_end(8)
+        self.add(root)
+
+        # Header row: Airglide mark + close button
+        mark_row = Gtk.Box(spacing=4)
+        mark_row.set_halign(Gtk.Align.CENTER)
+        self.close_btn = Gtk.Button(label="×")
+        self.close_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.close_btn.set_tooltip_text("Minimize Airglide" if is_primary else "Close this Airglide")
+        self.close_btn.connect("clicked", self._on_close_btn)
+        mark_row.pack_start(self.close_btn, False, False, 0)
+
+        self.mark = MarkWidget(62)
+        self.mark_box = Gtk.EventBox()
+        self.mark_box.set_visible_window(False)
+        self.mark_box.add(self.mark)
+        self.mark_box.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.ENTER_NOTIFY_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
+        )
+        self.mark_box.connect("button-press-event", self._on_mark_press)
+        self.mark_box.connect("motion-notify-event", self._on_mark_motion)
+        self.mark_box.connect("button-release-event", self._on_mark_release)
+        self.mark_box.connect("enter-notify-event", self._on_mark_hover, True)
+        self.mark_box.connect("leave-notify-event", self._on_mark_hover, False)
+        mark_row.pack_start(self.mark_box, False, False, 0)
+        root.pack_start(mark_row, False, False, 0)
+
+        # Expandable composer pill
+        self.composer = Gtk.Box(spacing=6)
+        self.composer.get_style_context().add_class("airglide-pill")
+        self.composer.set_halign(Gtk.Align.CENTER)
+        self.entry = Gtk.Entry(placeholder_text="Ask Airglide", max_length=3000)
+        self.entry.set_width_chars(32)
+        self.entry.get_style_context().add_class("airglide-entry")
+        self.entry.connect("changed", self._on_draft_changed)
+        self.entry.connect("activate", lambda _e: self._submit())
+        self.composer.pack_start(self.entry, True, True, 0)
+
+        self.mic_btn = self._icon_btn("🎙", "Listen · Ctrl+D", lambda: self.ctrl.send("mic"))
+        self.speak_btn = self._icon_btn("🔊", "Toggle spoken replies", lambda: self.ctrl.send("toggle-voice"))
+        self.menu_btn = self._icon_btn("⋯", "Models and settings", self._open_model_menu)
+        self.send_btn = self._icon_btn("↑", "Send", self._submit)
+        for btn in (self.mic_btn, self.speak_btn, self.menu_btn, self.send_btn):
+            self.composer.pack_start(btn, False, False, 0)
+        root.pack_start(self.composer, False, False, 0)
+
+        # Status pill + Stop button
+        self.status_box = Gtk.Box(spacing=6)
+        self.status_box.get_style_context().add_class("airglide-status")
+        self.status_box.set_halign(Gtk.Align.CENTER)
+        self.status_lbl = Gtk.Label(label="", xalign=0, wrap=True, max_width_chars=44)
+        self.status_box.pack_start(self.status_lbl, True, True, 0)
+        self.stop_btn = self._icon_btn("■", "Stop", lambda: self.ctrl.send("stop", {"id": self.worker_id}))
+        self.status_box.pack_end(self.stop_btn, False, False, 0)
+        root.pack_start(self.status_box, False, False, 0)
+
+        # Heard-words line
+        self.heard_lbl = Gtk.Label(label="", xalign=0.5, wrap=True, max_width_chars=48)
+        self.heard_lbl.get_style_context().add_class("airglide-status")
+        self.heard_lbl.set_halign(Gtk.Align.CENTER)
+        root.pack_start(self.heard_lbl, False, False, 0)
+
+        # Reply bubble
+        self.reply_box = Gtk.Box(spacing=8)
+        self.reply_box.get_style_context().add_class("airglide-reply")
+        self.reply_box.set_halign(Gtk.Align.CENTER)
+        self.reply_lbl = Gtk.Label(label="", xalign=0, wrap=True, max_width_chars=52)
+        self.reply_lbl.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.reply_lbl.set_selectable(True)
+        self.reply_box.pack_start(self.reply_lbl, True, True, 0)
+        self.reply_close = Gtk.Button(label="×")
+        self.reply_close.set_relief(Gtk.ReliefStyle.NONE)
+        self.reply_close.set_valign(Gtk.Align.START)
+        self.reply_close.connect("clicked", lambda _b: self.ctrl.send("dismiss-reply", {"id": self.worker_id}))
+        self.reply_box.pack_end(self.reply_close, False, False, 0)
+        self.reply_css = Gtk.CssProvider()
+        self.reply_box.get_style_context().add_provider(self.reply_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        root.pack_start(self.reply_box, False, False, 0)
+
+        # Inline Review card (with 700ms key-guard grace period)
+        self.review_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.review_box.get_style_context().add_class("airglide-review")
+        self.review_box.set_size_request(380, -1)
+        self.review_title = Gtk.Label(xalign=0, wrap=True, max_width_chars=46)
+        self.review_target = Gtk.Label(xalign=0, wrap=True, max_width_chars=46)
+        self.review_summary = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
+        self.review_summary.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.review_summary.set_selectable(True)
+        self.review_scope = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
+        self.review_scope.get_style_context().add_class("dim-label")
+        self.review_data = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
+        self.review_data.get_style_context().add_class("dim-label")
+        for lbl in (self.review_title, self.review_target, self.review_summary, self.review_scope, self.review_data):
+            self.review_box.pack_start(lbl, False, False, 0)
+        review_btns = Gtk.Box(spacing=8)
+        self.decline_btn = Gtk.Button(label="Decline")
+        self.decline_btn.connect("clicked", lambda _b: self.ctrl.send("review-decline"))
+        review_btns.pack_start(self.decline_btn, False, False, 0)
+        self.allow_app_btn = Gtk.Button(label="Allow for app")
+        self.allow_app_btn.connect("clicked", self._on_approve_app)
+        review_btns.pack_end(self.allow_app_btn, False, False, 0)
+        self.allow_btn = Gtk.Button(label="Allow once")
+        self.allow_btn.get_style_context().add_class("airglide-allow-btn")
+        self.allow_btn.connect("clicked", self._on_approve)
+        review_btns.pack_end(self.allow_btn, False, False, 0)
+        self.review_box.pack_start(review_btns, False, False, 4)
+        root.pack_start(self.review_box, False, False, 0)
+
+        # Usage-pause recovery bar
+        self.usage_box = Gtk.Box(spacing=8)
+        self.usage_box.get_style_context().add_class("airglide-pill")
+        self.usage_box.set_halign(Gtk.Align.CENTER)
+        cont = Gtk.Button(label="Continue")
+        cont.connect("clicked", lambda _b: self.ctrl.send("resume-usage", {"id": self.worker_id, "voice": False}))
+        cont_v = Gtk.Button(label="Continue with voice")
+        cont_v.connect("clicked", lambda _b: self.ctrl.send("resume-usage", {"id": self.worker_id, "voice": True}))
+        self.usage_box.pack_start(cont, False, False, 0)
+        self.usage_box.pack_start(cont_v, False, False, 0)
+        root.pack_start(self.usage_box, False, False, 0)
+
+    def _icon_btn(self, glyph, tip, fn):
+        btn = Gtk.Button(label=glyph)
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        btn.set_tooltip_text(tip)
+        btn.get_style_context().add_class("airglide-icon-btn")
+        btn.connect("clicked", lambda _b: fn())
+        return btn
+
+    def _draw_transparent(self, _widget, cr):
+        if not HAS_CAIRO:
+            return False
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        return False
+
+    def _on_delete(self, *_):
+        if self.is_primary:
+            self.ctrl.send("hide")
+        else:
+            self.ctrl.send("close-worker", {"id": self.worker_id})
+        return True
+
+    def _on_close_btn(self, *_):
+        if not self.is_primary:
+            self.ctrl.send("close-worker", {"id": self.worker_id})
+        elif self.expanded:
+            self.ctrl.send("fold")
+        else:
+            self.ctrl.send("hide")
+
+    def _on_enter(self, *_):
+        self.ctrl.send("hover", {"id": self.worker_id, "over": True})
+        return False
+
+    def _on_leave(self, *_):
+        self.ctrl.send("hover", {"id": self.worker_id, "over": False})
+        return False
+
+    def _on_mark_hover(self, _widget, _event, over):
+        self.mark.hovered = over
+        self.mark.queue_draw()
+        self._update_close_visibility()
+        return False
+
+    def _on_mark_press(self, _widget, event):
+        if event.button == 3:
+            self.ctrl.popup_menu(event)
+            return True
+        if event.button == 1:
+            self.ctrl.send("note-foreground")
+            wx, wy = self.get_position()
+            self.drag_start = (event.x_root, event.y_root, wx, wy, False)
+            return True
+        return False
+
+    def _on_mark_motion(self, _widget, event):
+        if not self.drag_start:
+            return False
+        sx, sy, wx, wy, dragging = self.drag_start
+        dx, dy = event.x_root - sx, event.y_root - sy
+        if not dragging and math.hypot(dx, dy) >= 6:
+            dragging = True
+            self.drag_start = (sx, sy, wx, wy, True)
+        if dragging:
+            nx, ny = int(wx + dx), int(wy + dy)
+            self.docked_pos = (nx, ny)
+            self.move(nx, ny)
+        return True
+
+    def _on_mark_release(self, _widget, event):
+        if event.button != 1 or not self.drag_start:
+            return False
+        dragging = self.drag_start[4]
+        self.drag_start = None
+        if not dragging:
+            self.ctrl.send("click-mark", {"id": self.worker_id})
+        return True
+
+    def _on_draft_changed(self, entry):
+        if self.syncing:
+            return
+        self.ctrl.send("draft", {"id": self.worker_id, "text": entry.get_text()})
+
+    def _submit(self):
+        text = self.entry.get_text().strip()
+        if not text:
+            return
+        self.ctrl.send("submit", {"id": self.worker_id, "text": text, "spoken": False})
+
+    def _open_model_menu(self):
+        self.ctrl.popup_model_menu()
+
+    def _review_settled(self):
+        return self.review_id is not None and time.monotonic() >= self.review_ready_at
+
+    def _on_approve(self, *_):
+        if self._review_settled():
+            self.ctrl.send("review-approve")
+
+    def _on_approve_app(self, *_):
+        if self._review_settled():
+            self.ctrl.send("review-approve-app")
+
+    def _on_key(self, _window, event):
+        keyval = event.keyval
+        state = event.state
+        ctrl_mod = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        alt_mod = bool(state & Gdk.ModifierType.MOD1_MASK)
+
+        if self.review_id is not None:
+            if keyval == Gdk.KEY_Escape:
+                self.ctrl.send("review-cancel")
+                return True
+            if alt_mod and keyval in (Gdk.KEY_d, Gdk.KEY_D):
+                self.ctrl.send("review-decline")
+                return True
+            if alt_mod and keyval in (Gdk.KEY_a, Gdk.KEY_A):
+                self._on_approve()
+                return True
+            if alt_mod and keyval in (Gdk.KEY_u, Gdk.KEY_U):
+                self._on_approve_app()
+                return True
+            return False
+
+        if ctrl_mod and keyval in (Gdk.KEY_d, Gdk.KEY_D):
+            self.ctrl.send("mic")
+            return True
+        if keyval == Gdk.KEY_Escape:
+            if self.expanded:
+                self.ctrl.send("fold")
+            elif self.busy:
+                self.ctrl.send("stop", {"id": self.worker_id})
+            elif not self.is_primary:
+                self.ctrl.send("close-worker", {"id": self.worker_id})
+            elif self.reply_box.get_visible() or self.status_box.get_visible():
+                self.ctrl.send("stop", {"id": self.worker_id})
+            else:
+                self.ctrl.send("hide")
+            return True
+        return False
+
+    def _update_close_visibility(self):
+        show = False
+        if not self.expanded and self.review_id is None:
+            if not self.is_primary:
+                show = not self.busy
+            else:
+                show = self.mark.hovered
+        self.close_btn.set_visible(show)
+
+    def _set_review(self, review):
+        if review is None:
+            self.review_id = None
+            if self.review_timer:
+                GLib.source_remove(self.review_timer)
+                self.review_timer = None
+            self.review_box.hide()
+            return
+        rid = review["id"]
+        is_new = rid != self.review_id
+        self.review_id = rid
+        self.review_title.set_markup(f"<b>{GLib.markup_escape_text(review.get('title') or 'Review action')}</b>")
+        target = review.get("target") or ""
+        self.review_target.set_text(target)
+        self.review_target.set_visible(bool(target))
+        self.review_summary.set_text(review.get("summary") or review.get("actionLabel") or "")
+        scope = review.get("scope") or ""
+        self.review_scope.set_text(scope)
+        self.review_scope.set_visible(bool(scope))
+        data_note = review.get("dataNote") or ""
+        self.review_data.set_text(data_note)
+        self.review_data.set_visible(bool(data_note))
+        allow_app = bool(review.get("allowForApp"))
+        if allow_app:
+            app_name = review.get("appGrantName") or "this app"
+            self.allow_app_btn.set_label(f"Allow in {app_name} until quit")
+        self.allow_app_btn.set_visible(allow_app)
+        self.review_box.show()
+        if is_new:
+            self.review_ready_at = time.monotonic() + 0.7
+            self.allow_btn.set_sensitive(False)
+            self.allow_app_btn.set_sensitive(False)
+            if self.review_timer:
+                GLib.source_remove(self.review_timer)
+            self.review_timer = GLib.timeout_add(720, self._unlock_review)
             self.present()
-            self.show_answer(packet)
-            self.idle()
-        except Exception as exc:
-            self.failed(exc)
+            self.decline_btn.grab_focus()
+
+    def _unlock_review(self):
+        self.review_timer = None
+        if self.review_id is not None:
+            self.allow_btn.set_sensitive(True)
+            self.allow_app_btn.set_sensitive(True)
+        return False
+
+    def update(self, worker_state, global_state):
+        self.syncing = True
+        try:
+            self.last_state = worker_state
+            self.busy = bool(worker_state.get("busy"))
+            listening = bool(worker_state.get("listening"))
+            self.mark.set_visual_state(self.busy, listening)
+
+            want_expanded = not global_state.get("compact", True) and bool(worker_state.get("selected"))
+            newly_expanded = want_expanded and not self.expanded
+            self.expanded = want_expanded
+            self.composer.set_visible(want_expanded)
+
+            draft = worker_state.get("draft") or ""
+            if self.entry.get_text() != draft:
+                self.entry.set_text(draft)
+                self.entry.set_position(len(draft))
+
+            self.speak_btn.set_label("🔊" if global_state.get("speakEnabled") else "🔇")
+            self.mic_btn.set_label("⏹" if listening else "🎙")
+
+            status_text = worker_state.get("status") or ""
+            if self.is_primary and not status_text:
+                status_text = global_state.get("status") or ""
+            show_status = bool(status_text) or self.busy or listening
+            self.status_lbl.set_text(status_text or ("Listening…" if listening else "Working…"))
+            self.status_box.set_visible(show_status)
+
+            heard = global_state.get("heard") if self.is_primary else None
+            if heard and heard.get("text"):
+                self.heard_lbl.set_text("Heard: " + heard["text"])
+                self.heard_lbl.show()
+            else:
+                self.heard_lbl.hide()
+
+            reply = worker_state.get("reply")
+            if reply and reply.get("text"):
+                self.reply_lbl.set_text(reply["text"])
+                rules = [
+                    f"background-color: {reply.get('background', '#FFFFFF')}",
+                    f"color: {reply.get('color', '#171A20')}",
+                ]
+                font_rules = [f"font-size: {max(75, int(float(reply.get('size', 1.0)) * 100))}%"]
+                if reply.get("bold"):
+                    font_rules.append("font-weight: bold")
+                if reply.get("italic"):
+                    font_rules.append("font-style: italic")
+                if reply.get("underline"):
+                    font_rules.append("text-decoration: underline")
+                css = (
+                    ".airglide-reply {" + ";".join(rules) + ";}"
+                    ".airglide-reply label {" + ";".join(font_rules) + ";}"
+                )
+                self.reply_css.load_from_data(css.encode("utf-8"))
+                self.reply_box.show()
+            else:
+                self.reply_box.hide()
+
+            self._set_review(worker_state.get("review"))
+            self.usage_box.set_visible(bool(worker_state.get("usageResume")))
+            self._update_close_visibility()
         finally:
-            self.desktop.close()
+            self.syncing = False
 
-    def show_answer(self, packet):
-        if packet.get("dismiss"):
-            if self.last:
-                self.last.destroy()
-                self.last = None
+        if newly_expanded:
+            self.present()
+            self.entry.grab_focus()
+
+
+class DesktopApp:
+    """Coordinates CoreBridge, floating bars, overlays, tray icon, and management windows."""
+
+    def __init__(self, gtk_app, extra_args=None, demo=False, skip_welcome=False):
+        self.gtk_app = gtk_app
+        self.demo = demo
+        self.skip_welcome = skip_welcome
+        self.wayland = (
+            os.environ.get("XDG_SESSION_TYPE") == "wayland"
+            or "Wayland" in type(Gdk.Display.get_default()).__name__
+        )
+        self.state = None
+        self.concealed = False
+        self.bars_hidden = False
+        self.bars = {}
+        self.bar_order = []
+        self.viewers = {}
+        self.sides = {}
+        self.movies = {}
+        self.permissions_win = None
+        self.settings_win = None
+        self.voice_win = None
+        self.rules_win = None
+        self.tray = None
+        self.on_state_callbacks = []
+
+        install_css()
+        self.guidance = overlays.GuidanceOverlay()
+        self.coaching = overlays.CoachingOverlay(lambda aid: self.send("annotation-dismiss", {"id": aid}))
+        self._init_tray()
+        self._watch_displays()
+
+        self.bridge = shell.CoreBridge(
+            extra_args=extra_args,
+            on_event=self.on_event,
+            on_ask=self.on_ask,
+            on_exit=self.on_core_exit,
+        )
+        self.bridge.start()
+
+    def send(self, cmd, data=None):
+        self.bridge.send(cmd, data)
+
+    def _init_tray(self):
+        # Use Gtk.StatusIcon when available; Wayland/minimal desktops still have mark right-click menu.
+        try:
+            icon_path = str(shell.BASE / "airglide.svg")
+            if hasattr(Gtk, "StatusIcon"):
+                tray = Gtk.StatusIcon.new_from_file(icon_path)
+                tray.set_tooltip_text("Airglide · Ctrl+Alt+G")
+                tray.connect("activate", lambda _t: self.send("toggle"))
+                tray.connect("popup-menu", lambda _t, btn, when: self.popup_menu(None, btn, when))
+                self.tray = tray
+        except Exception:
+            self.tray = None
+
+    def _watch_displays(self):
+        screen = Gdk.Screen.get_default()
+        if screen:
+            screen.connect("monitors-changed", lambda _s: self._push_displays())
+            screen.connect("size-changed", lambda _s: self._push_displays())
+
+    def _primary_bounds(self):
+        displays = shell.read_displays()
+        primary = next((d for d in displays if d.get("primary")), displays[0])
+        b = primary["bounds"]
+        return b["x"], b["y"], b["width"], b["height"]
+
+    def _push_displays(self):
+        displays = shell.read_displays()
+        bx, by, bw, bh = self._primary_bounds()
+        self.guidance.set_bounds(bx, by, bw, bh)
+        self.coaching.set_bounds(bx, by, bw, bh)
+        self.send("displays", {"displays": displays})
+
+    def on_event(self, name, data):
+        if name == "ready":
+            displays = shell.read_displays()
+            bx, by, bw, bh = self._primary_bounds()
+            self.guidance.set_bounds(bx, by, bw, bh)
+            self.coaching.set_bounds(bx, by, bw, bh)
+            self.send("start", {
+                "demo": self.demo,
+                "skipWelcome": self.skip_welcome,
+                "displays": displays,
+            })
+        elif name == "state":
+            self._apply_state(data or {})
+        elif name == "meter":
+            level = float((data or {}).get("level") or 0.0)
+            listening = bool((data or {}).get("listening"))
+            for bar in self.bars.values():
+                if bar.last_state and bar.last_state.get("listening"):
+                    bar.mark.set_visual_state(bar.busy, listening, level)
+                else:
+                    bar.mark.set_visual_state(bar.busy, False, 0.0)
+        elif name == "annotations":
+            self.coaching.update(data or [])
+        elif name == "bars":
+            self.bars_hidden = not bool(data)
+            self._sync_bar_visibility()
+        elif name == "yield":
+            self._yield_focus()
+        elif name == "outline" and data:
+            self.guidance.show_outline(data)
+        elif name == "view" and data:
+            key = data["key"]
+            win = self.viewers.get(key)
+            if win is None:
+                self.viewers[key] = overlays.ViewerWindow(key, data, lambda k: self.viewers.pop(k, None))
+            else:
+                win.update_content(data)
+        elif name == "side" and data:
+            sid = str(data["id"])
+            win = self.sides.get(sid)
+            if win is None:
+                self.sides[sid] = overlays.SideDeskWindow(sid, data, self._on_side_closed)
+            else:
+                win.update_content(data)
+        elif name == "side-close" and data:
+            win = self.sides.pop(str(data["id"]), None)
+            if win:
+                win.destroy()
+        elif name == "movie" and data:
+            mid = str(data["id"])
+            win = self.movies.get(mid)
+            if win is None:
+                self.movies[mid] = overlays.MovieDeskWindow(mid, data, self.send)
+            else:
+                win.update_state(data)
+        elif name == "movie-front" and data:
+            win = self.movies.get(str(data["id"]))
+            if win:
+                win.present()
+        elif name == "movie-close" and data:
+            win = self.movies.pop(str(data["id"]), None)
+            if win:
+                win.destroy()
+        elif name == "permissions":
+            if data is None:
+                if self.permissions_win:
+                    self.permissions_win.destroy()
+                    self.permissions_win = None
+            else:
+                if self.permissions_win is None:
+                    self.permissions_win = windows.PermissionsWindow(self.send)
+                self.permissions_win.update(data)
+        elif name == "settings":
+            if data is None:
+                if self.settings_win:
+                    self.settings_win.destroy()
+                    self.settings_win = None
+            else:
+                if self.settings_win is None:
+                    self.settings_win = windows.SettingsWindow(self.send)
+                self.settings_win.update(data)
+        elif name == "voice":
+            if data is None:
+                if self.voice_win:
+                    self.voice_win.destroy()
+                    self.voice_win = None
+            else:
+                if self.voice_win is None:
+                    self.voice_win = windows.VoiceWindow(self.send)
+                self.voice_win.update(data)
+        elif name == "rules":
+            if data is None:
+                if self.rules_win:
+                    self.rules_win.destroy()
+                    self.rules_win = None
+            else:
+                if self.rules_win is None:
+                    self.rules_win = windows.RulesWindow(self.send)
+                self.rules_win.update(data)
+        elif name == "notice" and data:
+            if self.state is not None:
+                self.state["status"] = str(data)
+        elif name == "relaunch":
+            self.quit(relaunch=True)
+        elif name == "quit":
+            self.gtk_app.quit()
+
+    def on_ask(self, name, data):
+        if name == "conceal":
+            self.concealed = bool(data)
+            self._sync_bar_visibility()
+            if self.concealed:
+                self.guidance.hide()
+                self.coaching.hide_all()
+            else:
+                self.coaching.show_all()
+            while Gtk.events_pending():
+                Gtk.main_iteration_do(False)
+            return True
+        if name == "yield":
+            self._yield_focus()
+            return True
+        if name == "launch":
+            return shell.launch_desktop_app(str(data or ""))
+        if name == "open":
+            return shell.open_path_or_uri(str(data or ""))
+        if name == "reveal":
+            return shell.reveal_file(str(data or ""))
+        if name == "settings":
+            return shell.open_desktop_settings(str(data or ""))
+        if name == "pick-movie":
+            parent = next(iter(self.bars.values()), None)
+            return shell.pick_movie_dialog(parent)
+        return None
+
+    def _on_side_closed(self, sid):
+        self.sides.pop(sid, None)
+        self.send("side-closed", {"id": sid})
+
+    def _yield_focus(self):
+        for bar in self.bars.values():
+            if bar.get_visible() and bar.get_window():
+                bar.get_window().lower()
+
+    def _apply_state(self, state):
+        self.state = state
+        assistants = state.get("assistants") or []
+        live_ids = [item["id"] for item in assistants]
+        self.bar_order = live_ids
+
+        for gone in list(self.bars.keys()):
+            if gone not in live_ids:
+                self.bars.pop(gone).destroy()
+
+        flights = []
+        for idx, item in enumerate(assistants):
+            wid = item["id"]
+            bar = self.bars.get(wid)
+            if bar is None:
+                bar = AssistantBar(self, wid, is_primary=(idx == 0))
+                self.bars[wid] = bar
+            bar.is_primary = (idx == 0)
+            bar.update(item, state)
+            if item.get("flight"):
+                flights.append(item["flight"])
+
+        self._arrange_bars()
+        self._sync_bar_visibility()
+        if not self.concealed:
+            self.guidance.set_flights(flights)
+
+        for cb in list(self.on_state_callbacks):
+            cb(state)
+
+    def _arrange_bars(self):
+        count = len(self.bar_order)
+        if count == 0:
             return
-        if "reveal" in packet:
-            self.reveal(packet["reveal"])
-            return
-        image, file = packet.get("image"), packet.get("file")
-        if packet.get("preview"):
-            loader = GdkPixbuf.PixbufLoader.new()
-            loader.write(base64.b64decode(packet["preview"]))
-            loader.close()
-            image = loader.get_pixbuf()
-        elif file and file.endswith((".png", ".svg")):
-            image = GdkPixbuf.Pixbuf.new_from_file_at_scale(file, 470, 300, True)
-        if packet.get("replace") and self.last:
-            self.last.destroy()
-        message = packet["message"]
-        self.last = self.line("Airglide", message, packet.get("style"), image, file)
-        if self.settings["speak"] and message:
-            self.speaker = audio.speak(message)
+        bx, by, bw, _bh = self._primary_bounds()
+        cols = max(1, min(count, bw // 410))
+        for idx, wid in enumerate(self.bar_order):
+            bar = self.bars.get(wid)
+            if bar is None or bar.docked_pos is not None:
+                continue
+            row = idx // cols
+            in_row = min(cols, count - row * cols)
+            cell = bw / in_row
+            center = bx + ((idx % cols) + 0.5) * cell
+            pref = bar.get_preferred_size()[1]
+            width = max(90, pref.width)
+            bar.move(int(center - width / 2), int(by + 10 + row * 180))
 
-    def ask(self, words, share):
-        profile = dict(self.settings, screenContext=share)
-        if profile["kind"] == "Offline preview":
-            raise RuntimeError("Choose a model in Settings, or type help for offline tools.")
-        if profile["remember"] and not self.key:
-            self.key = off_thread(lambda: engine.secret(profile, "lookup"))
-        done = []
-        for _ in range(6):
-            image = None
-            if share:
-                self.hide()
-                delay(350)
-                image = self.desktop.capture(profile["control"])
-                host = urlsplit(profile["endpoint"]).netloc
-                if not dialogs.confirm(self, "Share this screenshot?", f"Send this image to {host} for the current request?",
-                                       "Send image", image):
-                    raise RuntimeError("Screenshot withheld.")
-                self.present()
-            if self.cancelled:
-                raise RuntimeError("Stopped.")
-            self.status.set_text("Asking model…")
-            jpeg = scaled(image, (1600, 1200)).save_to_bufferv("jpeg", ["quality"], ["85"])[1] if image else b""
-            packet = self.call("model", words=words, profile=profile, key=self.key, image=encode(jpeg),
-                               previous=self.history, performed=done)
-            if "mark" in packet:
-                step = packet["mark"]
-                return {"message": step["message"] or "Here", "image": marked(image, step)}
-            if "review" in packet:
-                step = packet["review"]
-                summary = (step["title"] or step["action"])[:120] + "\n\n" + packet["summary"]
-                if not dialogs.confirm(self, "Save a local file?", summary, "Save"):
-                    raise RuntimeError("File creation declined.")
-                return self.call("approve")
-            if "input" not in packet:
-                return packet
-            self.act(packet, image)
-            done.append(packet["input"])
-            if not share:
-                return {"message": "Action performed."}
-            delay(400)
-        return {"message": "Stopped after six approved actions. Check the result before continuing."}
+    def _sync_bar_visibility(self):
+        show = bool(self.state and self.state.get("visible")) and not self.concealed and not self.bars_hidden
+        for bar in self.bars.values():
+            if show:
+                if not bar.get_visible():
+                    bar.show_all()
+                    bar.update(bar.last_state or {}, self.state or {})
+            else:
+                bar.hide()
 
-    def act(self, packet, image):
-        if not self.settings["control"]:
-            raise RuntimeError("Enable reviewed desktop actions in Settings first.")
-        step = packet["input"]
-        self.hide()
-        delay(320)
-        target = self.desktop.target(step)
-        detail = step["label"]
-        if step["action"] == "click" and step.get("text"):
-            detail = "Click “" + step["text"] + "”"
-        preview = marked(image, step) if step.get("x") is not None else None
-        if not dialogs.confirm(self, "Review desktop action", f"{detail}\n\nTarget window or app\n{target.name}", image=preview):
-            raise RuntimeError("Action declined.")
-        delay(320)
-        if self.cancelled:
-            raise RuntimeError("Stopped.")
-        self.desktop.perform(packet, target, image)
+    def popup_model_menu(self):
+        menu = Gtk.Menu()
+        models = (self.state or {}).get("models") or []
+        for m in models:
+            item = Gtk.CheckMenuItem(label=m["title"])
+            item.set_active(bool(m.get("selected")))
+            mid = m["id"]
+            item.connect("activate", lambda _i, i=mid: self.send("switch-model", {"id": i}))
+            menu.append(item)
+        menu.append(Gtk.SeparatorMenuItem())
+        manage = Gtk.MenuItem(label="Manage models and voice…")
+        manage.connect("activate", lambda _i: self.send("open-settings"))
+        menu.append(manage)
+        menu.show_all()
+        menu.popup_at_pointer(None)
+
+    def popup_menu(self, event=None, _button=0, _time=0):
+        menu = Gtk.Menu()
+        st = self.state or {}
+
+        def add_item(label, fn):
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", lambda _i: fn())
+            menu.append(item)
+            return item
+
+        add_item("Show or Hide Airglide    Ctrl+Alt+G", lambda: self.send("toggle"))
+        add_item("Toggle Command Field", lambda: self.send("toggle-command"))
+        add_item("Stop All", lambda: self.send("stop-all"))
+
+        approvals = st.get("approvals") or []
+        if approvals:
+            sub = Gtk.Menu()
+            for grant in approvals:
+                app_id = grant["app"]
+                gitem = Gtk.MenuItem(label=f"{grant['name']}  ×")
+                gitem.connect("activate", lambda _i, a=app_id: self.send("revoke-app", {"app": a}))
+                sub.append(gitem)
+            parent = Gtk.MenuItem(label="Apps allowed until you quit")
+            parent.set_submenu(sub)
+            menu.append(parent)
+
+        menu.append(Gtk.SeparatorMenuItem())
+        for m in st.get("models") or []:
+            item = Gtk.CheckMenuItem(label=m["title"])
+            item.set_active(bool(m.get("selected")))
+            mid = m["id"]
+            item.connect("activate", lambda _i, i=mid: self.send("switch-model", {"id": i}))
+            menu.append(item)
+
+        paces = st.get("paces") or []
+        if paces:
+            pace_sub = Gtk.Menu()
+            cur = st.get("pace")
+            for p in paces:
+                pitem = Gtk.CheckMenuItem(label=p["label"])
+                pitem.set_active(p["value"] == cur)
+                val = p["value"]
+                pitem.connect("activate", lambda _i, v=val: self.send("pace", {"value": v}))
+                pace_sub.append(pitem)
+            pace_parent = Gtk.MenuItem(label="Action Pace")
+            pace_parent.set_submenu(pace_sub)
+            menu.append(pace_parent)
+
+        add_item("Play Offline Preview", lambda: self.send("demo"))
+        menu.append(Gtk.SeparatorMenuItem())
+
+        speak = Gtk.CheckMenuItem(label="Speak Replies")
+        speak.set_active(bool(st.get("speakEnabled")))
+        speak.connect("activate", lambda _i: self.send("toggle-voice"))
+        menu.append(speak)
+
+        add_item("Rules…", lambda: self.send("open-rules"))
+        add_item("Permissions…", lambda: self.send("open-permissions"))
+        add_item("Settings…", lambda: self.send("open-settings"))
+        add_item("Copy Last Status", self._copy_status)
+        menu.append(Gtk.SeparatorMenuItem())
+        add_item("Quit Airglide", self.quit)
+
+        menu.show_all()
+        menu.popup_at_pointer(event)
+
+    def _copy_status(self):
+        text = (self.state or {}).get("status") or ""
+        if not text and self.bar_order:
+            first = self.bars.get(self.bar_order[0])
+            if first and first.last_state:
+                text = first.last_state.get("status") or (first.last_state.get("reply") or {}).get("text") or ""
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
+
+    def on_core_exit(self):
+        self.cleanup()
+        self.gtk_app.quit()
+
+    def cleanup(self):
+        self.coaching.close_all()
+        self.guidance.destroy()
+        for win in list(self.bars.values()):
+            win.destroy()
+        self.bars.clear()
+        for group in (self.viewers, self.sides, self.movies):
+            for win in list(group.values()):
+                win.destroy()
+            group.clear()
+        for win in (self.permissions_win, self.settings_win, self.voice_win, self.rules_win):
+            if win:
+                win.destroy()
+
+    def quit(self, relaunch=False):
+        self.bridge.stop()
+        self.cleanup()
+        self.gtk_app.quit()
+        if relaunch:
+            os.execv(sys.executable, [sys.executable, "-I", str(shell.BASE / "airglide")])

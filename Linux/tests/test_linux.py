@@ -4,77 +4,218 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
-import ui
-from ui import Gtk, GdkPixbuf, GLib
-import desktop
-import engine
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf, GLib, Gtk
+
 import portal
+import shell
+import ui
+
+
+def pump_until(predicate, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        while Gtk.events_pending():
+            Gtk.main_iteration_do(False)
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+class SessionHarness:
+    """Drives airglide-core directly through shell.CoreBridge inside a GLib/GTK pump."""
+
+    def __init__(self):
+        self.events = []
+        self.state = None
+        self.rules = None
+        self.settings = None
+        self.permissions = None
+        self.views = []
+        self.ready = False
+        self.bridge = shell.CoreBridge(on_event=self._on_event, on_ask=self._on_ask)
+        self.bridge.start()
+        assert pump_until(lambda: self.ready, 10.0), "airglide-core did not emit ready"
+        self.bridge.send("start", {"skipWelcome": True, "displays": shell.read_displays()})
+        assert pump_until(lambda: self.state is not None and self.state.get("visible"), 8.0), "initial state missing"
+
+    def _on_event(self, name, data):
+        self.events.append((name, data))
+        if name == "ready":
+            self.ready = True
+        elif name == "state":
+            self.state = data
+        elif name == "rules":
+            self.rules = data
+        elif name == "settings":
+            self.settings = data
+        elif name == "permissions":
+            self.permissions = data
+        elif name == "view":
+            self.views.append(data)
+
+    def _on_ask(self, name, data):
+        if name == "open":
+            return "Text Editor"
+        if name in ("conceal", "yield", "reveal", "settings"):
+            return True
+        return None
+
+    def primary(self):
+        return (self.state or {}).get("assistants", [{}])[0]
+
+    def submit_and_wait(self, text, predicate=None, timeout=10.0):
+        prev_reply = self.primary().get("reply")
+        self.bridge.send("submit", {"text": text, "spoken": False})
+
+        def done():
+            p = self.primary()
+            if predicate:
+                return predicate(self.state, p)
+            if p.get("busy"):
+                return False
+            if p.get("review"):
+                return True
+            if p.get("hasError"):
+                return True
+            return p.get("reply") != prev_reply and p.get("reply") is not None
+
+        assert pump_until(done, timeout), f"Timed out waiting for '{text}'; state={self.primary()}"
+        return self.primary()
+
+    def stop(self):
+        self.bridge.stop()
 
 
 class LinuxTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
+        self.old_output = os.environ.get("AIRGLIDE_OUTPUT")
         os.environ["AIRGLIDE_OUTPUT"] = self.dir.name
-        self.worker = engine.Engine()
-        self.addCleanup(self.worker.stop)
+        self.addCleanup(self._restore_env)
 
-    def ask(self, words):
-        return self.worker.call("local", words=words)
+    def _restore_env(self):
+        if self.old_output is None:
+            os.environ.pop("AIRGLIDE_OUTPUT", None)
+        else:
+            os.environ["AIRGLIDE_OUTPUT"] = self.old_output
 
-    def test_local_conversation(self):
-        self.assertEqual(self.ask("calculate 9*8+1")["message"], "9*8+1 = 73")
-        self.assertEqual(self.ask("make it red")["style"]["color"], "#FF334F")
-        note = self.ask("write a note saying Hello Linux")
-        self.assertIn("Hello Linux", Path(note["file"]).read_text())
-        self.assertTrue(self.ask("explain the sky")["needsModel"])
-        self.assertEqual(self.ask("close tab")["chord"], "ctrl+w")
-        self.assertEqual(self.ask("press enter")["input"]["text"], "return")
-        self.assertEqual(self.ask("type hello")["input"]["text"], "hello")
-        with self.assertRaises(RuntimeError):
-            desktop.find_app("launch-this; echo untrusted")
+    def test_offline_session_and_artifacts(self):
+        harness = SessionHarness()
+        self.addCleanup(harness.stop)
 
-    def test_artifacts(self):
-        chart = self.worker.call("table", words="Name\tSales\nA\t10\nB\t20")
-        revised = self.ask("make it a pie chart")
-        for packet in [chart, revised]:
-            image = GdkPixbuf.Pixbuf.new_from_file(packet["file"])
-            self.assertGreater(image.get_width(), 900)
-        draft = self.ask("email the chart to me@example.org")
-        self.assertIn("X-Unsent: 1", Path(draft["file"]).read_text())
-        self.ask("start live diagram")
-        self.ask("add to diagram research")
-        self.assertTrue(Path(self.ask("export diagram as png")["file"]).exists())
-        self.assertIn(b"<svg", base64.b64decode(self.ask("draw a clock")["preview"]))
-        self.assertIn("second-hand", Path(self.ask("save clock as Noon")["file"]).read_text())
+        p = harness.submit_and_wait("Can you hear me?")
+        self.assertEqual(p["reply"]["text"], "I can read your message")
 
-    def test_settings(self):
-        current = engine.defaults()
-        with patch.object(engine, "CONFIG", Path(self.dir.name) / "test.json"):
-            engine.save(dict(current, key="never-write-me"))
-            self.assertEqual(engine.load(), current)
-            self.assertNotIn("never-write-me", engine.CONFIG.read_text())
-        self.assertNotEqual(engine.account(current), engine.account(dict(current, endpoint="https://example.org")))
-        with self.assertRaisesRegex(RuntimeError, "HTTPS"):
-            self.worker.call("validate", profile=dict(current, endpoint="http://example.org", model="test"))
+        p = harness.submit_and_wait("calculate 9*8+1")
+        self.assertIn("9*8+1 = 73", p["reply"]["text"])
 
-    def test_model(self):
+        p = harness.submit_and_wait("make it red")
+        self.assertEqual(p["reply"]["color"], "#FF334F")
+
+        p = harness.submit_and_wait("write a note saying Hello Linux")
+        notes = list(Path(self.dir.name).rglob("*.txt"))
+        self.assertTrue(any("Hello Linux" in f.read_text(encoding="utf-8") for f in notes))
+
+        harness.submit_and_wait("bar chart titled Visits with May 10, June 14")
+        harness.submit_and_wait("make it a pie chart")
+        pngs = list(Path(self.dir.name).rglob("*.png"))
+        self.assertGreaterEqual(len(pngs), 2)
+        for png in pngs:
+            img = GdkPixbuf.Pixbuf.new_from_file(str(png))
+            self.assertGreater(img.get_width(), 900)
+
+        harness.submit_and_wait("start live diagram")
+        harness.submit_and_wait("add to diagram research")
+        harness.submit_and_wait("export diagram as png")
+
+        harness.submit_and_wait("draw a clock")
+        saved = harness.submit_and_wait("save clock as Noon")
+        self.assertIn("Noon.svg", saved["reply"]["text"])
+        svgs = list(Path(self.dir.name).rglob("*.svg")) + list((Path.home() / "Airglide").rglob("*.svg"))
+        self.assertTrue(any("second-hand" in f.read_text(encoding="utf-8") for f in svgs))
+
+    def test_parallel_workers_rules_and_review(self):
+        harness = SessionHarness()
+        self.addCleanup(harness.stop)
+
+        harness.bridge.send("submit", {"text": "/demo", "spoken": False})
+        harness.bridge.send("submit", {"text": "Meanwhile, can you hear me?", "spoken": False})
+        self.assertTrue(
+            pump_until(lambda: len((harness.state or {}).get("assistants") or []) >= 2, 8.0),
+            "Expected a second parallel assistant",
+        )
+        harness.bridge.send("stop-all")
+        self.assertTrue(
+            pump_until(lambda: len((harness.state or {}).get("assistants") or []) == 1, 6.0),
+            "Expected stop-all to collapse back to one assistant",
+        )
+
+        # Rules window round-trip
+        harness.bridge.send("open-rules")
+        self.assertTrue(pump_until(lambda: harness.rules is not None, 5.0))
+        harness.bridge.send("rule-save", {
+            "triggerKind": "instruction",
+            "scope": "session",
+            "task": "Keep replies concise",
+        })
+        self.assertTrue(
+            pump_until(lambda: any("Keep replies concise" in r["task"] for r in (harness.rules or {}).get("rules", [])), 5.0)
+        )
+        rid = next(r["id"] for r in harness.rules["rules"] if "Keep replies concise" in r["task"])
+        harness.bridge.send("rule-delete", {"id": rid})
+        self.assertTrue(
+            pump_until(lambda: not any(r["id"] == rid for r in (harness.rules or {}).get("rules", [])), 5.0)
+        )
+        harness.bridge.send("rules-close")
+
+        # Review gate (task history always asks first)
+        harness.submit_and_wait("Can you hear me?")
+        harness.bridge.send("submit", {"text": "Show my task history", "spoken": False})
+        self.assertTrue(
+            pump_until(lambda: any(a.get("review") for a in (harness.state or {}).get("assistants", [])), 6.0)
+        )
+        harness.bridge.send("review-approve")
+        self.assertTrue(
+            pump_until(lambda: not any(a.get("review") for a in (harness.state or {}).get("assistants", [])), 6.0)
+        )
+
+        # Permissions window
+        harness.bridge.send("open-permissions")
+        self.assertTrue(pump_until(lambda: harness.permissions is not None and len(harness.permissions.get("rows", [])) == 5, 5.0))
+        harness.bridge.send("permissions-finish", {"started": True})
+
+    def test_settings_discovery_and_model_call(self):
         seen = []
-        response = {}
 
         class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                seen.append((self.headers.get("Authorization"), request))
-                content = json.dumps(response)
+            def do_GET(self):
+                seen.append(("GET", self.path, self.headers.get("Authorization")))
                 self.send_response(200)
+                self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
+                self.wfile.write(json.dumps({"data": [{"id": "gpt-4.1", "capabilities": {"vision": True}}]}).encode())
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append(("POST", self.path, self.headers.get("Authorization"), body))
+                reply = json.dumps({"action": "done", "message": "Sky is blue."})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": reply}}]}).encode())
 
             def log_message(self, *_):
                 pass
@@ -83,83 +224,102 @@ class LinuxTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        profile = dict(engine.defaults(), kind="OpenAI compatible", model="test",
-                       endpoint=f"http://127.0.0.1:{server.server_port}/v1/chat/completions")
 
-        def query(action, **params):
-            response.clear()
-            response.update(action=action, **params)
-            return self.worker.call("model", words="help", profile=profile, key="example")
+        harness = SessionHarness()
+        self.addCleanup(harness.stop)
 
-        self.assertEqual(query("done", message="Hello")["message"], "Hello")
-        self.assertEqual(seen[0][0], "Bearer example")
-        self.assertIn("Linux", seen[0][1]["messages"][0]["content"][0]["text"])
-        with self.assertRaisesRegex(RuntimeError, "control is off"):
-            query("type", text="hello")
-        profile.update(control=True)
-        self.assertEqual(query("shortcut", text="new tab")["chord"], "ctrl+t")
-        with self.assertRaises(RuntimeError):
-            query("shortcut", text="Super+R")
-        with self.assertRaises(RuntimeError):
-            query("type", text="hello\n")
-        with self.assertRaises(RuntimeError):
-            query("click", x=0.5, y=0.5)
-        self.assertIn("review", query("document", text="review this"))
-        self.assertEqual(list(Path(self.dir.name).iterdir()), [])
-        self.assertTrue(Path(self.worker.call("approve")["file"]).exists())
-        with self.assertRaises(RuntimeError):
-            self.worker.call("approve")
-        response.update(action="highlight", x=0.5, y=0.3, width=0.2, height=0.1)
-        result = self.worker.call("model", words="here", profile=dict(profile, screenContext=True),
-                                  image=ui.encode(b"image"))
-        self.assertEqual(result["mark"]["action"], "highlight")
-        self.assertEqual(seen[-1][1]["messages"][0]["content"][1]["image_url"]["url"],
-                         "data:image/jpeg;base64,aW1hZ2U=")
+        harness.bridge.send("open-settings")
+        self.assertTrue(pump_until(lambda: harness.settings is not None, 5.0))
+        harness.bridge.send("settings-new")
+        harness.bridge.send("settings-provider", {"kind": "OpenAI compatible"})
+        harness.bridge.send("settings-edit", {
+            "endpoint": f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
+            "key": "test-loopback-key",
+            "model": "gpt-4.1",
+        })
+        harness.bridge.send("settings-discover")
+        self.assertTrue(
+            pump_until(lambda: (harness.settings or {}).get("discovery", {}).get("kind") == "loaded", 8.0),
+            f"Discovery did not load: {harness.settings}",
+        )
+        harness.bridge.send("settings-save")
+        self.assertTrue(pump_until(lambda: harness.settings is None, 5.0))
 
-    def test_screen(self):
-        if desktop.Desktop().wayland:
-            self.skipTest("Real Wayland sharing requires interactive permission")
-        image = desktop.Desktop().capture(False)
-        step = {"action": "click", "x": 0.5, "y": 0.5}
-        self.assertTrue(desktop.unchanged(image, image.copy(), step))
-        self.assertFalse(desktop.unchanged(image, desktop.marked(image, step), step))
-        self.assertEqual(desktop.target_point({"x": 1, "y": 0}, (120, 60)), (119, 0))
-        with self.assertRaises(RuntimeError):
-            desktop.target_point({"x": -1, "y": 1}, (120, 80))
-        with patch.object(desktop, "xdo") as xdo:
-            xdo.side_effect = ["425", "Different title"]
-            with self.assertRaisesRegex(RuntimeError, "changed"):
-                desktop.Desktop().perform(self.ask("press enter"), desktop.Target("App", ("12", "App")))
-            self.assertEqual(xdo.call_count, 2)
+        p = harness.submit_and_wait("Why is the sky blue?")
+        self.assertEqual(p["reply"]["text"], "Sky is blue.")
+        self.assertTrue(any(item[2] == "Bearer test-loopback-key" for item in seen))
 
-    def test_wayland_events(self):
+    def test_agent_helper_capture_and_reach(self):
+        if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+            self.skipTest("Wayland capture requires interactive portal")
+        proc = subprocess.Popen(
+            [sys.executable, "-I", str(shell.BASE / "agent.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            encoding="utf-8",
+        )
+        def cleanup_agent():
+            proc.terminate()
+            proc.wait(timeout=3)
+            proc.stdin.close()
+            proc.stdout.close()
+
+        self.addCleanup(cleanup_agent)
+
+        def call(op, args=None):
+            proc.stdin.write(json.dumps({"op": op, "args": args or {}}) + "\n")
+            proc.stdin.flush()
+            packet = json.loads(proc.stdout.readline())
+            self.assertNotIn("error", packet)
+            return packet["result"]
+
+        reach = call("reach")
+        self.assertTrue(reach["screen"])
+        shot = call("capture", {"x": 0, "y": 0, "width": 320, "height": 200, "png": False})
+        jpeg = base64.b64decode(shot["jpeg"])
+        sample = base64.b64decode(shot["sample"])
+        self.assertTrue(jpeg.startswith(b"\xff\xd8"))
+        self.assertEqual(len(sample), 128 * 80)
+
+        png_shot = call("capture", {"x": 10, "y": 10, "width": 120, "height": 80, "png": True})
+        self.assertEqual(png_shot["width"], 120)
+        self.assertEqual(png_shot["height"], 80)
+        self.assertTrue(base64.b64decode(png_shot["png"]).startswith(b"\x89PNG"))
+
+    def test_wayland_portal_events(self):
         remote = portal.Remote.__new__(portal.Remote)
         remote.bus, remote.path = None, "/test"
         remote.node, remote.size, remote.devices = 42, (800, 600), 3
         with patch.object(portal, "bus_call") as send:
-            remote.pointer((400, 300), 0)
-            self.assertEqual(send.call_args_list[0].args[3].unpack(), ("/test", {}, 42, 400, 300))
-            self.assertEqual([c.args[3].unpack()[-1] for c in send.call_args_list[1:]], [1, 0])
-            remote.chord([65507, 116])
-            self.assertEqual([c.args[3].unpack()[-2:] for c in send.call_args_list[3:]],
-                             [(65507, 1), (116, 1), (116, 0), (65507, 0)])
+            remote.pointer_event("down", 400, 300, 800, 600, button=1)
+            remote.pointer_event("up", 400, 300, 800, 600, button=1)
+            self.assertEqual(send.call_args_list[0].args[3].unpack(), ("/test", {}, 42, 400.0, 300.0))
+            self.assertEqual(send.call_args_list[1].args[3].unpack()[-2:], (0x110, 1))
+            self.assertEqual(send.call_args_list[3].args[3].unpack()[-2:], (0x110, 0))
+            remote.key_event(116, 1, True)
+            remote.key_event(116, 1, False)
+            self.assertEqual(send.call_args_list[4].args[3].unpack()[-2:], (0xFFE3, 1))
+            self.assertEqual(send.call_args_list[5].args[3].unpack()[-2:], (116, 1))
             remote.devices = 0
             with self.assertRaises(RuntimeError):
-                remote.pointer((0, 0), 0)
+                remote.pointer_event("down", 0, 0, 800, 600)
 
-    def test_window(self):
+    def test_gtk_floating_bar(self):
         app = Gtk.Application()
         app.register(None)
-        window = ui.Assistant(app)
-        self.addCleanup(window.close)
-        window.entry.set_text("calculate 6*7")
-        window.submit()
-        self.assertIn("6*7 = 42", [s.get_text() for s in window.last.get_children() if isinstance(s, Gtk.Label)])
-        self.assertFalse(window.busy)
-        window.entry.set_text("open Firefox")
-        window.submit()
-        self.assertIn("Enable reviewed desktop actions in Settings first.",
-                      [s.get_text() for s in window.feed.get_children()[-1].get_children() if isinstance(s, Gtk.Label)])
+        desktop_app = ui.DesktopApp(app, skip_welcome=True)
+        self.addCleanup(desktop_app.quit)
+        self.assertTrue(pump_until(lambda: bool(desktop_app.bars), 8.0))
+        desktop_app.send("submit", {"text": "calculate 6*7", "spoken": False})
+        self.assertTrue(
+            pump_until(
+                lambda: any(
+                    b.last_state and b.last_state.get("reply") and "6*7 = 42" in b.last_state["reply"]["text"]
+                    for b in desktop_app.bars.values()
+                ),
+                8.0,
+            )
+        )
 
 
 if __name__ == "__main__":

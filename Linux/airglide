@@ -6,52 +6,117 @@ import sys
 
 os.umask(0o077)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import engine
 
 
 def main():
     parser = argparse.ArgumentParser(description="Airglide for Linux")
-    parser.add_argument("--demo", action="store_true", help="open an offline example")
-    parser.add_argument("--check", action="store_true", help="exercise the GTK window and worker, then exit")
+    parser.add_argument("--demo", action="store_true", help="open an offline preview")
+    parser.add_argument("--local", action="store_true", help="use a local model endpoint")
+    parser.add_argument("--toggle", action="store_true", help="show or hide the running Airglide bar")
+    parser.add_argument("--recordable", action="store_true", help="keep Airglide visible during screen captures")
+    parser.add_argument("--movie", help="open a video file in Airglide Studio")
+    parser.add_argument("--whisper", help="path to a whisper.cpp model file")
+    parser.add_argument("--whisper-lang", help="language code for local speech recognition")
+    parser.add_argument("--check", action="store_true", help="exercise the GTK bar and core session, then exit")
     args = parser.parse_args()
+
     try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gio, GLib, Gtk
         import ui
-        from gi.repository import Gtk, GLib
     except (ImportError, ValueError) as exc:
         sys.exit(f"Install Python 3, PyGObject and GTK 3 introspection data. {exc}")
+
     if not Gtk.init_check()[0]:
         sys.exit("Airglide needs a Wayland or X11 desktop session.")
+
     os.environ.setdefault("AIRGLIDE_OUTPUT", str(Path(
         GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or Path.home() / "Downloads") / "Airglide"))
     GLib.set_application_name("Airglide")
     GLib.set_prgname("airglide")
-    app = Gtk.Application(application_id="io.github.neuralProcessor314.Airglide" if not args.check else None)
-    status = 1
 
-    def activate(app):
-        nonlocal status
-        if app.get_windows():
-            app.get_windows()[0].present()
-            return
-        try:
-            window = ui.Assistant(app)
-            if args.check:
-                result = window.worker.call("local", words="calculate 8*7")
-                if result["message"] != "8*7 = 56":
-                    raise RuntimeError("Unexpected offline result")
-                window.show_answer(result)
-                print("Airglide OK", "Wayland" if window.desktop.wayland else "X11")
-                GLib.idle_add(window.close)
-            elif args.demo:
-                window.entry.set_text("bar chart titled Visits with Mon 12, Tue 28, Wed 19, Thu 34")
-                GLib.idle_add(window.submit)
-            status = 0
-        except Exception as exc:
-            print(f"Airglide failed to start: {exc}", file=sys.stderr)
-            app.quit()
+    core_args = []
+    if args.local:
+        core_args.append("--local")
+    if args.recordable:
+        core_args.append("--recordable")
+    if args.movie:
+        core_args.extend(["--movie", args.movie])
+    if args.whisper:
+        core_args.extend(["--whisper", args.whisper])
+    if args.whisper_lang:
+        core_args.extend(["--whisper-lang", args.whisper_lang])
 
-    app.connect("activate", activate)
-    return app.run([sys.argv[0]]) or status
+    flags = Gio.ApplicationFlags.HANDLES_COMMAND_LINE if not args.check else Gio.ApplicationFlags.NON_UNIQUE
+    app_id = None if args.check else "io.github.neuralProcessor314.Airglide"
+    app = Gtk.Application(application_id=app_id, flags=flags)
+
+    controller = {"inst": None, "status": 1 if args.check else 0}
+
+    def start_controller():
+        if controller["inst"] is not None:
+            return controller["inst"]
+        app.hold()
+        inst = ui.DesktopApp(app, extra_args=core_args, demo=args.demo, skip_welcome=args.check)
+        controller["inst"] = inst
+        if args.check:
+            run_check(inst)
+        return inst
+
+    def run_check(inst):
+        sent = {"asked": False}
+
+        def on_state(state):
+            if not state.get("visible"):
+                return
+            if not sent["asked"]:
+                sent["asked"] = True
+                inst.send("submit", {"text": "calculate 8*7", "spoken": False})
+                return
+            for assistant in state.get("assistants") or []:
+                reply = assistant.get("reply")
+                if reply and "8*7 = 56" in reply.get("text", ""):
+                    print("Airglide OK", "Wayland" if inst.wayland else "X11")
+                    controller["status"] = 0
+                    inst.quit()
+                    app.release()
+                    return
+
+        def on_timeout():
+            print("Airglide check timed out", file=sys.stderr)
+            controller["status"] = 1
+            inst.quit()
+            app.release()
+            return False
+
+        inst.on_state_callbacks.append(on_state)
+        GLib.timeout_add_seconds(12, on_timeout)
+
+    def on_activate(_app):
+        inst = start_controller()
+        if not args.check:
+            inst.send("toggle")
+
+    def on_command_line(_app, cmdline):
+        argv = cmdline.get_arguments()[1:]
+        already = controller["inst"] is not None
+        inst = start_controller()
+        if already:
+            if "--toggle" in argv or not argv:
+                inst.send("toggle")
+        elif "--toggle" in argv:
+            inst.send("open", {"expand": True})
+        return 0
+
+    if args.check:
+        app.connect("activate", lambda _a: start_controller())
+        code = app.run([sys.argv[0]])
+        return code or controller["status"]
+
+    app.connect("activate", on_activate)
+    app.connect("command-line", on_command_line)
+    return app.run(sys.argv) or controller["status"]
 
 
 if __name__ == "__main__":

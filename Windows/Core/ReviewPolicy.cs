@@ -569,7 +569,9 @@ static partial class ReviewPolicy
     {
         static string Name(string? value) => Regex.Replace((value ?? "").Trim(), @"(?i)\.exe$|\s+", "", RegexOptions.CultureInvariant);
         return terminalProcesses.Contains(Name(context.AppName)) || terminalProcesses.Contains(Name(context.BundleIdentifier)) ||
-            (context.WindowClass != null && terminalClasses.Contains(context.WindowClass));
+            (context.WindowClass != null && terminalClasses.Contains(context.WindowClass)) ||
+            OperatingSystem.IsLinux() &&
+            ReviewLine.AppKindOf(context.AppName, context.BundleIdentifier, context.WindowClass, context.WindowTitle) == AppKind.Terminal;
     }
 
     // A key chord such as "ctrl+enter" or "shift+delete": its modifiers and its key.

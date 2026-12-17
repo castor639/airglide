@@ -322,4 +322,26 @@ public class ReviewLineTests
         Assert.True(gate.Resolve(send.Id, new ReviewResolutionInput.ExplicitApprove(ApprovalSource.ButtonClick)));
         Assert.False(Assert.IsType<ApprovalResolution.Approved>(await wait).Ticket.ForApp);
     }
+
+    [Fact]
+    public void LinuxTerminalsAndPasswordPromptsAlwaysAsk()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        Assert.Equal(AppKind.Terminal, ReviewLine.AppKindOf("Terminal", "org.gnome.Terminal.desktop", "gnome-terminal-server"));
+        Assert.Equal(AppKind.Terminal, ReviewLine.AppKindOf("Konsole", "org.kde.konsole.desktop", "konsole"));
+        Assert.Equal(AppKind.Credential, ReviewLine.AppKindOf("Polkit", "polkit-gnome-authentication-agent-1"));
+        Assert.Equal(AppKind.SystemTool, ReviewLine.AppKindOf("Settings", "org.gnome.Settings.desktop", "gnome-control-center"));
+        Assert.Equal(AppKind.Browser, ReviewLine.AppKindOf("Firefox", "firefox-esr.desktop", "firefox-esr"));
+
+        var terminalCtx = new ReviewContext(
+            Prompt: "type ls",
+            Provider: Profile.Chat,
+            AppName: "Terminal",
+            BundleIdentifier: "org.gnome.Terminal.desktop",
+            WindowClass: "gnome-terminal-server",
+            AutomaticActionsEnabled: true);
+        var decision = ReviewPolicy.Evaluate(new Step("type", Text: "ls"), terminalCtx);
+        var req = Assert.IsType<ReviewDecision.RequireReview>(decision).Request;
+        Assert.Null(req.Grant);
+    }
 }

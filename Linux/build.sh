@@ -15,6 +15,7 @@ case "$target" in
     *) echo 'Choose linux-x64, linux-arm64, linux-musl-x64 or linux-musl-arm64.' >&2; exit 2 ;;
 esac
 out="../dist/airglide-$rid"
+rm -rf "$out"
 mkdir -p "$out"
 dotnet publish Airglide.csproj -c Release -r "$rid" --self-contained true -o "$out/lib"
 cp airglide *.py *.desktop *.svg README.md ../LICENSE install.sh setup-voice.sh "$out/"

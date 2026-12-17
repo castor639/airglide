@@ -11,8 +11,8 @@ if [ -e "$bin/airglide" ] && [ "$(readlink "$bin/airglide" || true)" != "$dest/a
     echo "Another launcher already exists at $bin/airglide" >&2
     exit 1
 fi
-cp -R lib *.py *.svg airglide README.md LICENSE "$dest/"
-chmod +x "$dest/airglide" "$dest/lib/airglide-core"
+cp -R lib *.py *.svg airglide setup-voice.sh README.md LICENSE "$dest/"
+chmod +x "$dest/airglide" "$dest/lib/airglide-core" "$dest/setup-voice.sh"
 ln -sfn "$dest/airglide" "$bin/airglide"
 cp airglide.svg "$data/icons/hicolor/scalable/apps/$id.svg"
 # Quote paths for desktop entries, including home directories with spaces.
