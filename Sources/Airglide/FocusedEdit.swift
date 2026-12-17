@@ -6,11 +6,17 @@ struct FocusedEdit {
     let text: String
 
     init?(_ prompt: String) {
-        // A speech recognizer writes a comma where a typed lead-in has the colon. Without either,
-        // "the following" stays part of the text, as in "type the following day works".
-        let pattern = #"(?i)^(?:(?:please|can you|could you) )?type (?:the following(?:: |\s*,\s*(?=\S)))?"#
+        // A speech recognizer writes a comma where a typed lead-in has the colon, or nothing at all. Without either,
+        // "the following" is still the lead-in, unless the word after it is one it describes, as in
+        // "type the following day works".
+        let described = "day|days|week|weeks|month|months|year|years|morning|afternoon|evening|night|weekend|time|page|pages|"
+            + "line|lines|step|steps|item|items"
+        let pattern = #"(?i)^(?:(?:please|can you|could you) )?type (?:the following(?:: |\s*,\s*(?=\S)|\s+(?!(?:"#
+            + described + #")\b)(?=\S)))?"#
         guard let prefix = prompt.range(of: pattern, options: .regularExpression) else { return nil }
-        let value = String(prompt[prefix.upperBound...])
+        // Only a "please" set off by a comma closes the request. Other closers can be part of the text, as in "type thanks".
+        let value = CommandPhrase.droppingClosers(String(prompt[prefix.upperBound...]),
+                                                  keeping: ["thanks", "thank you", "now", "for me"], afterComma: true)
         guard !value.isEmpty else { return nil }
         if value.count >= 2, (value.first == "“" && value.last == "”" || value.first == "\"" && value.last == "\"") {
             text = String(value.dropFirst().dropLast())

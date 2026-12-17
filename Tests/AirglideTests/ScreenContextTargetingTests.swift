@@ -625,4 +625,33 @@ final class ScreenContextTargetingTests: XCTestCase {
         XCTAssertTrue(formatted.contains("Nested video/screen-share regions"))
         XCTAssertTrue(formatted.contains("yt-player"))
     }
+
+    // MARK: Parsers built once
+
+    func testRequestParsersReadEachRequestTheSameWayEveryTime() {
+        // Their patterns are built once and shared, so the second and third readings must match the first.
+        for _ in 0..<3 {
+            let click = NamedClick("Please click the Save button in TextEdit.")
+            XCTAssertEqual(click?.label, "Save")
+            XCTAssertEqual(click?.app, "TextEdit")
+            XCTAssertNil(NamedClick("click Save and close"))
+            XCTAssertNil(NamedClick("open Safari"))
+            let locate = TargetQuery("Where is the Subscribe button on YouTube?")
+            XCTAssertEqual(locate?.intent, .locate)
+            XCTAssertEqual(locate?.label, "Subscribe")
+            XCTAssertEqual(locate?.contextHint, "YouTube")
+            let ordinal = TargetQuery("click the second result in Safari")
+            XCTAssertEqual(ordinal?.intent, .click)
+            XCTAssertEqual(ordinal?.ordinal, .index(2))
+            XCTAssertEqual(ordinal?.itemKind, "result")
+            XCTAssertEqual(ordinal?.app, "Safari")
+            XCTAssertNil(TargetQuery("top"))
+            let spatial = TargetQuery("click the top left button")
+            XCTAssertEqual(spatial?.label, "left")
+            XCTAssertEqual(spatial?.spatialHint, .top)
+            XCTAssertEqual(TargetQuery.parseOrdinalLabel("The last one"), .last)
+            XCTAssertEqual(TargetQuery.parseOrdinalLabel("3rd"), .index(3))
+            XCTAssertNil(TargetQuery.parseOrdinalLabel("eleventh"))
+        }
+    }
 }

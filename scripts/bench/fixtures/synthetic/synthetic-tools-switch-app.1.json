@@ -1,0 +1,27 @@
+{
+  "id": "synthetic-tools-switch-app",
+  "call": 1,
+  "provider": "tools",
+  "path": "/v1/chat/completions",
+  "captured": {
+    "app_commit": null,
+    "os": "synthetic, not a capture",
+    "display": "1440x900, made up"
+  },
+  "synthetic": true,
+  "body_bytes": 1269,
+  "body": {
+    "model": "synthetic-model",
+    "temperature": 0,
+    "max_tokens": 640,
+    "messages": [
+      {
+        "role": "user",
+        "content": "You operate Mac apps. Choose ONE action based on the latest user request.\nOutput only one JSON object matching one of the examples. Replace example content with user data.\nBar chart: {\"action\":\"bar\",\"title\":\"Visitors\",\"labels\":[\"Mon\",\"Tue\"],\"values\":[40,90]}\nDonut or pie chart: {\"action\":\"donut\",\"title\":\"Visits\",\"labels\":[\"North\",\"South\"],\"values\":[80,20]}\nFor a chart revision preserve the title, labels and values unless the user changes them.\nWrite or summarize in TextEdit, only when asked to write: {\"action\":\"document\",\"title\":\"Title\",\"text\":\"Actual complete prose for the requested document.\"}\nUse previous data for follow-ups. Include only supplied facts. Omit invented dates, signatures, placeholders and markdown.\nShow files or folder in Finder: {\"action\":\"reveal\"}\nUse Calculator: {\"action\":\"calculate\",\"text\":\"45*9\"} (digits and + - * / only, no equals).\nOpen or switch to an app by name: {\"action\":\"open\",\"text\":\"Calculator\"}\nOther: {\"action\":\"answer\",\"text\":\"Short reply\"}\nLast output: \nUser: switch to calculator"
+      }
+    ],
+    "response_format": {
+      "type": "json_object"
+    }
+  }
+}

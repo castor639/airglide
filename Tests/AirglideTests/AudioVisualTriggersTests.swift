@@ -148,9 +148,11 @@ final class AudioVisualTriggersTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("not found"))
         }
 
-        // 3. Cancelled task stops before analyzing.
+        // 3. Cancelled task stops before analyzing. The task cancels itself first, so the call cannot finish
+        // before the cancellation lands on a fast runner.
         let cancelled = Task {
-            try await SoundMonitor.classifySamples([Float](repeating: 0, count: 16000), rate: 16000, cues: [.snap])
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await SoundMonitor.classifySamples([Float](repeating: 0, count: 16000), rate: 16000, cues: [.snap])
         }
         cancelled.cancel()
         do {

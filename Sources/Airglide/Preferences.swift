@@ -9,6 +9,8 @@ enum Vault {
     }
 
     static func read(account: String) throws -> String {
+        let started = ContinuousClock.now
+        defer { Timings.keyRead(since: started) }
         var options = query(account)
         options[kSecReturnData as String] = true
         var item: CFTypeRef?
@@ -18,7 +20,17 @@ enum Vault {
         return String(decoding: data, as: UTF8.self)
     }
 
+    /// Whether a key is saved for the account. Only the item's attributes are asked for, never the key.
+    static func contains(account: String) -> Bool {
+        var options = query(account)
+        options[kSecReturnAttributes as String] = true
+        var item: CFTypeRef?
+        return SecItemCopyMatching(options as CFDictionary, &item) == errSecSuccess
+    }
+
     static func write(_ key: String, account: String) throws {
+        // A key kept in memory for this account is read again after any change, whether or not it succeeds.
+        defer { KeyMemory.shared.forget(account: account) }
         let options = query(account)
         if key.isEmpty {
             let result = SecItemDelete(options as CFDictionary)
@@ -31,6 +43,68 @@ enum Vault {
             result = SecItemAdd(options.merging(data) { _, new in new } as CFDictionary, nil)
         }
         if result != errSecSuccess { throw UserIssue("Unable to save API key in Keychain.") }
+    }
+}
+
+/// Keys read from the Keychain, kept in memory for this run so a request does not wait on the Keychain each time.
+/// A key is kept by its account. It is read again after that account's key is saved or removed, and after the
+/// models change. Keys are never written anywhere else, and descriptions leave them out.
+final class KeyMemory: KeyStore, @unchecked Sendable {
+    static let shared = KeyMemory(store: VaultKeyStore())
+
+    private let store: KeyStore
+    private let lock = NSLock()
+    private var keys: [String: String] = [:]
+    /// Counts every change, so a read that a save or removal overtook is not kept.
+    private var generation = 0
+
+    init(store: KeyStore) {
+        self.store = store
+    }
+
+    /// The account's key: from memory after the first read that succeeded, or empty when none is saved.
+    func read(account: String) throws -> String {
+        let (kept, started) = lock.withLock { (keys[account], generation) }
+        if let kept { return kept }
+        let key = try store.read(account: account)
+        lock.withLock {
+            if generation == started { keys[account] = key }
+        }
+        return key
+    }
+
+    func write(_ key: String, account: String) throws {
+        defer { forget(account: account) }
+        try store.write(key, account: account)
+    }
+
+    /// Whether a read for the account is answered from memory.
+    func holds(account: String) -> Bool {
+        lock.withLock { keys[account] != nil }
+    }
+
+    func forget(account: String) {
+        lock.withLock {
+            keys[account] = nil
+            generation += 1
+        }
+    }
+
+    func forgetAll() {
+        lock.withLock {
+            keys = [:]
+            generation += 1
+        }
+    }
+}
+
+extension KeyMemory: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    var description: String { "KeyMemory(keys: redacted)" }
+
+    var debugDescription: String { description }
+
+    var customMirror: Mirror {
+        Mirror(self, children: ["keys": "redacted"], displayStyle: .class)
     }
 }
 
@@ -148,7 +222,7 @@ struct Preferences: View {
                                     Text(profile.settings.provider.rawValue).font(.caption).foregroundStyle(.secondary)
                                 }.lineLimit(1)
                                 Spacer()
-                                if profile.id == model.library.selected {
+                                if session.launchSettings == nil && profile.id == model.library.selected {
                                     Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
                                         .accessibilityLabel("Active")
                                 }
@@ -379,6 +453,14 @@ struct Preferences: View {
             }
 
             TextField("Model ID", text: $model.draft.settings.model, prompt: Text("From your provider"))
+            if model.draft.settings.takesEffort {
+                Picker("Reasoning effort", selection: $model.draft.settings.effort) {
+                    Text("Provider default").tag(String?.none)
+                    ForEach(Settings.effortLevels, id: \.self) { level in
+                        Text(level.capitalized).tag(String?.some(level))
+                    }
+                }
+            }
         }
     }
 
@@ -437,11 +519,13 @@ struct Preferences: View {
                 if model.draft.settings.usesScreen {
                     Text("Each step sends your display to this model. Without Screen Recording access, Airglide uses text only.")
                         .foregroundStyle(.secondary).font(.callout)
-                    Toggle(automatic ? "Allow automatic desktop actions" : "Allow desktop actions with individual approval",
-                           isOn: $model.draft.settings.allowActions)
-                    Text("Manage Screen Recording and Accessibility in the Airglide menu under Permissions.")
-                        .foregroundStyle(.secondary).font(.callout)
                 }
+                Toggle(automatic ? "Allow automatic desktop actions" : "Allow desktop actions with individual approval",
+                       isOn: $model.draft.settings.allowActions)
+                Text(ProfileSetupModel.actionsNote(allowActions: model.draft.settings.allowActions))
+                    .foregroundStyle(.secondary).font(.callout)
+                Text("Manage Screen Recording and Accessibility in the Airglide menu under Permissions.")
+                    .foregroundStyle(.secondary).font(.callout)
                 let warnings = model.permissionWarnings(for: permissions.snapshot)
                 if !warnings.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
@@ -457,7 +541,7 @@ struct Preferences: View {
                                     permissions.openSettings(for: .screenRecording)
                                 }
                             }
-                            if !permissions.snapshot.accessibility && model.draft.settings.usesScreen && model.draft.settings.allowActions {
+                            if !permissions.snapshot.accessibility && model.draft.settings.allowActions {
                                 Button("Accessibility Settings") {
                                     permissions.openSettings(for: .accessibility)
                                 }

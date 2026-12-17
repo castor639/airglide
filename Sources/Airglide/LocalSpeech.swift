@@ -11,7 +11,7 @@ extension CommandLine {
 struct Utterance {
     var voiceThreshold: Double = 0.065
     // The same pause ends a sentence in both speech engines.
-    var silenceSeconds: Double = VoiceEndpoint.Timing().pause.inSeconds
+    var silenceSeconds: Double = VoiceEndpoint.Timing.launch.pause.inSeconds
     var maxSeconds: Double = 18
     var minVoicedSeconds: Double = 0.12
     var leadInSeconds: Double = 0.18
@@ -316,6 +316,8 @@ final class LocalSpeech {
             let level = min(1, rms * 10)
             onLevel(level)
             guard let samples = self.detector.append(chunk, rate: rate, level: level) else { return }
+            Timings.whisperEnded(audioSeconds: Double(samples.count) / rate, leadInSeconds: self.detector.leadInSeconds,
+                                 pauseSeconds: self.detector.silenceSeconds)
             let language = SpeechLocale.whisperLanguageCode(for: self.locale)
             let pending = self.decode
             self.decode = Task { [weak self] in
@@ -396,7 +398,9 @@ final class LocalSpeech {
                                  onError: @escaping (String) -> Void) async {
         while token == generation && !Task.isCancelled {
             do {
+                Timings.decodeStarted()
                 let raw = try await transcriber(samples, rate, model, language)
+                Timings.decodeEnded()
                 guard token == generation, !Task.isCancelled else { return }
                 errorPolicy.recordSuccess()
                 let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -106,8 +106,7 @@ private final class MockWorkspaceDriver: WorkspaceDriver {
                 return .existingTabMismatch(actualTitle: window.title, expectedTitle: expectedTitle)
             }
         }
-        return .usable(window: window, menuTitle: axTrusted ? target.name : nil,
-                       controlCount: axTrusted ? 6 : 0, accessibilityVerified: axTrusted)
+        return .usable(window: window, menuTitle: axTrusted ? target.name : nil, accessibilityVerified: axTrusted)
     }
 
     func sleep(_ duration: Duration) async throws {
@@ -126,11 +125,173 @@ private final class MockWorkspaceDriver: WorkspaceDriver {
     }
 }
 
+/// App folders that count their reads, holding apps a test can install.
+private final class FolderScript: @unchecked Sendable {
+    private let lock = NSLock()
+    private var apps: [AppEntry]
+    private var date = Date(timeIntervalSince1970: 1_000)
+    private var reads = 0
+    private var readsOnMain = 0
+    private var stampReads = 0
+
+    init(apps: [AppEntry]) {
+        self.apps = apps
+    }
+
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    /// Full reads of the folders, every app bundle in them.
+    var scans: Int { locked { reads } }
+    var scansOnMainThread: Int { locked { readsOnMain } }
+    /// Checks of the folders' modification dates.
+    var stamps: Int { locked { stampReads } }
+
+    func install(_ app: AppEntry) {
+        locked {
+            apps.append(app)
+            date += 1
+        }
+    }
+
+    var folders: AppFolders {
+        AppFolders(scan: { [self] in
+            locked {
+                reads += 1
+                if Thread.isMainThread { readsOnMain += 1 }
+                return AppFolders.Scan(apps: apps, stamp: ["/Applications": date])
+            }
+        }, stamp: { [self] paths in
+            locked {
+                stampReads += 1
+                return Dictionary(uniqueKeysWithValues: paths.map { ($0, $0 == "/Applications" ? date : .distantPast) })
+            }
+        })
+    }
+}
+
 final class WorkspaceTargetingTests: XCTestCase {
     private let screenBounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
 
     private func fixtureCatalog() -> AppCatalog {
-        let installed: [AppEntry] = [
+        AppCatalog.merged(installed: fixtureInstalled, running: [], known: AppCatalog.builtInKnown)
+    }
+
+    /// Reads the installed apps from a script instead of the disk until the test ends.
+    @MainActor
+    private func readFolders(_ script: FolderScript) {
+        AppCatalog.invalidateCache()
+        AppCatalog.folders = script.folders
+    }
+
+    @MainActor
+    private func readDisk() {
+        AppCatalog.folders = .disk
+        AppCatalog.invalidateCache()
+    }
+
+    @MainActor
+    func testWordsThatAskForNoAppNeverReadTheAppFolders() {
+        let script = FolderScript(apps: fixtureInstalled)
+        readFolders(script)
+        defer { readDisk() }
+        for words in ["summarize this page for me", "What is the tallest mountain in Europe?", "Open Safari and search",
+                      "Don't open Safari", "reply to this email please", "make it bigger"] {
+            XCTAssertEqual(AppTarget.resolveResult(words), .notAnAppRequest, words)
+            XCTAssertNil(AppTarget.resolve(words), words)
+            XCTAssertNil(try AppTarget.resolveOrFail(words), words)
+        }
+        XCTAssertNil(AppTarget.leadingOpen("summarize this and then send it to Anna"))
+        XCTAssertEqual(script.scans, 0)
+        XCTAssertEqual(script.stamps, 0)
+    }
+
+    @MainActor
+    func testAppRequestsAnswerFromTheKeptAppsWithoutReadingThemAgain() {
+        let script = FolderScript(apps: fixtureInstalled)
+        readFolders(script)
+        defer { readDisk() }
+        let now = ContinuousClock.now
+        XCTAssertEqual(AppCatalog.resolveLive("open Shader Tool", at: now).target?.bundle, "dev.example.ShaderTool")
+        XCTAssertEqual(script.scans, 1, "With nothing kept, the first app request reads the folders once.")
+        for words in ["open Shader Tool", "switch to chrome", "Could you please open photobooth?", "open com.apple.PhotoBooth"] {
+            XCTAssertNotNil(AppCatalog.resolveLive(words, at: now + .seconds(5)).target, words)
+        }
+        XCTAssertEqual(script.scans, 1, "Kept apps answer without reading the folders again.")
+    }
+
+    @MainActor
+    func testAnOldReadIsRefreshedOffTheMainActor() async {
+        let script = FolderScript(apps: fixtureInstalled)
+        readFolders(script)
+        defer { readDisk() }
+        let now = ContinuousClock.now
+        _ = AppCatalog.resolveLive("open Shader Tool", at: now)
+        XCTAssertEqual(AppCatalog.resolveLive("open Shader Tool", at: now + .seconds(31)).target?.bundle,
+                       "dev.example.ShaderTool", "An old read still answers at once.")
+        await AppCatalog.refreshed()
+        XCTAssertEqual(script.scans, 2)
+        XCTAssertEqual(script.scansOnMainThread, 1, "Only the first read, with nothing kept yet, ran on the main actor.")
+    }
+
+    @MainActor
+    func testAnAppInstalledAMomentAgoIsFoundAtTheFirstTry() {
+        let script = FolderScript(apps: fixtureInstalled)
+        readFolders(script)
+        defer { readDisk() }
+        let now = ContinuousClock.now
+        _ = AppCatalog.resolveLive("open Shader Tool", at: now)
+        script.install(AppEntry(name: "Balatro", bundle: "com.playstack.balatro",
+                                url: URL(fileURLWithPath: "/Applications/Balatro.app")))
+        XCTAssertEqual(AppCatalog.resolveLive("open Balatro", at: now + .seconds(1)).target?.bundle, "com.playstack.balatro")
+        XCTAssertEqual(script.scans, 2, "A changed app folder is read once more.")
+        XCTAssertEqual(AppCatalog.resolveLive("open Balatro", at: now + .seconds(2)).target?.bundle, "com.playstack.balatro")
+        XCTAssertEqual(script.scans, 2)
+    }
+
+    @MainActor
+    func testAMissingAppIsLookedForOnceMoreBeforeTheAnswer() {
+        let script = FolderScript(apps: fixtureInstalled)
+        readFolders(script)
+        defer { readDisk() }
+        func missing(_ resolution: AppResolution) -> String? {
+            if case let .missing(query, _) = resolution { return query }
+            return nil
+        }
+        let now = ContinuousClock.now
+        _ = AppCatalog.resolveLive("open Shader Tool", at: now)
+        // Unchanged folders read moments ago hold nothing new.
+        XCTAssertEqual(missing(AppCatalog.resolveLive("open Balatro", at: now + .seconds(5))), "Balatro")
+        XCTAssertEqual(script.scans, 1)
+        // An old read is read once more before the answer, and the request after the judgement reads nothing again.
+        XCTAssertEqual(missing(AppCatalog.resolveLive("open Balatro", at: now + .seconds(31))), "Balatro")
+        XCTAssertEqual(script.scans, 2)
+        XCTAssertThrowsError(try AppTarget.resolveOrFail("open Balatro"))
+        XCTAssertEqual(script.scans, 2)
+    }
+
+    @MainActor
+    func testKeptAppsAnswerLikeTheCatalogTheyWereReadInto() {
+        let script = FolderScript(apps: fixtureInstalled)
+        readFolders(script)
+        defer { readDisk() }
+        let catalog = fixtureCatalog()
+        for words in ["打开 Photo Booth", "Could you please open photobooth?", "open com.apple.PhotoBooth", "switch to chrome",
+                      "Open the shader tool", "Hey Airglide, open Text Edit app please", "Can you go to 2048?",
+                      "Don't open Safari", "Open Safari and search", "Open that", "Open the photo", "open Photo Booth",
+                      "open Photos", "open Photo", "open Balatro", "open premiere pro"] {
+            XCTAssertEqual(AppTarget.resolveResult(words), AppTarget.resolveResult(words, catalog: catalog), words)
+        }
+        XCTAssertEqual(AppTarget.leadingOpen("Open Chrome and search for cats")?.rest,
+                       AppTarget.leadingOpen("Open Chrome and search for cats", catalog: catalog)?.rest)
+        XCTAssertEqual(script.scans, 1)
+    }
+
+    private var fixtureInstalled: [AppEntry] {
+        [
             AppEntry(name: "Photo Booth", bundle: "com.apple.PhotoBooth",
                      url: URL(fileURLWithPath: "/System/Applications/Photo Booth.app"),
                      aliases: ["photobooth"], isInstalled: true),
@@ -150,7 +311,22 @@ final class WorkspaceTargetingTests: XCTestCase {
                      url: URL(fileURLWithPath: "/Applications/Shader Tool.app"),
                      isInstalled: true)
         ]
-        return AppCatalog.merged(installed: installed, running: [], known: AppCatalog.builtInKnown)
+    }
+
+    @MainActor
+    func testOpeningAnAppFirstLeavesTheRestForAfter() {
+        let catalog = fixtureCatalog()
+        let step = AppTarget.leadingOpen("Open Chrome and search for cats", catalog: catalog)
+        XCTAssertEqual(step?.target.bundle, "com.google.Chrome")
+        XCTAssertEqual(step?.open, "Open Chrome")
+        XCTAssertEqual(step?.rest, "search for cats")
+        XCTAssertEqual(AppTarget.leadingOpen(#"switch to TextEdit, then type "hello and goodbye""#, catalog: catalog)?.rest,
+                       #"type "hello and goodbye""#)
+        XCTAssertEqual(AppTarget.leadingOpen("open photo booth and then chrome", catalog: catalog)?.rest, "open chrome")
+        XCTAssertNil(AppTarget.leadingOpen("open the file and send it", catalog: catalog))
+        XCTAssertNil(AppTarget.leadingOpen("don't open chrome and textedit", catalog: catalog))
+        XCTAssertNil(AppTarget.leadingOpen("open chrome", catalog: catalog))
+        XCTAssertNil(AppTarget.leadingOpen("open chrome and", catalog: catalog))
     }
 
     @MainActor
@@ -274,7 +450,7 @@ final class WorkspaceTargetingTests: XCTestCase {
             .init(running: [], workspace: Workspace(front: 10, frontName: "Finder", frontBundle: "com.apple.finder", windows: [])),
             .init(running: [launching], workspace: frontWS),
             .init(running: [launched], workspace: frontWS, contentOverride: .loading(reason: "camera preview initializing")),
-            .init(running: [launched], workspace: frontWS, contentOverride: .usable(window: win, menuTitle: "Photo Booth", controlCount: 4, accessibilityVerified: true))
+            .init(running: [launched], workspace: frontWS, contentOverride: .usable(window: win, menuTitle: "Photo Booth", accessibilityVerified: true))
         ])
 
         var policy = AppLaunchPolicy.default
@@ -361,6 +537,44 @@ final class WorkspaceTargetingTests: XCTestCase {
     }
 
     @MainActor
+    func testRepeatedOpensThroughOneCoordinatorLeaveNothingInFlight() async throws {
+        let calculator = AppTarget(name: "Calculator", bundle: "com.apple.calculator",
+                                   url: URL(fileURLWithPath: "/System/Applications/Calculator.app"))
+        let notes = AppTarget(name: "Notes", bundle: "com.apple.Notes", url: URL(fileURLWithPath: "/System/Applications/Notes.app"))
+        let calculatorWindow = WindowState(pid: 60, id: 1, bounds: CGRect(x: 100, y: 100, width: 300, height: 400), title: "Calculator")
+        let notesWindow = WindowState(pid: 70, id: 2, bounds: CGRect(x: 200, y: 100, width: 800, height: 600), title: "Notes")
+        let calculatorHandle = RunningAppHandle(pid: 60, bundle: calculator.bundle, localizedName: "Calculator",
+                                                isActive: true, isHidden: false, isFinishedLaunching: true)
+        let notesHandle = RunningAppHandle(pid: 70, bundle: notes.bundle, localizedName: "Notes",
+                                           isActive: true, isHidden: false, isFinishedLaunching: true)
+        let calculatorFront = Workspace(front: 60, frontName: "Calculator", frontBundle: calculator.bundle, windows: [calculatorWindow])
+        let notesFront = Workspace(front: 70, frontName: "Notes", frontBundle: notes.bundle, windows: [notesWindow, calculatorWindow])
+        let coordinator = AppLaunchCoordinator()
+
+        // An app already running and in front is opened twice in a row, each time after the last has ended.
+        let calculatorDriver = MockWorkspaceDriver(steps: [.init(running: [calculatorHandle], workspace: calculatorFront)])
+        for _ in 0..<2 {
+            let outcome = try await calculator.openWithOutcome(bounds: screenBounds, driver: calculatorDriver,
+                                                               coordinator: coordinator)
+            XCTAssertTrue(outcome.reusedProcess)
+            XCTAssertTrue(outcome.content.isUsable)
+            XCTAssertTrue(coordinator.isIdle, "Nothing of an ended launch stays in flight")
+        }
+        XCTAssertEqual(calculatorDriver.openCalls.count, 0)
+
+        // Then another app, not running yet, launches through the same coordinator.
+        let notesDriver = MockWorkspaceDriver(steps: [
+            .init(running: [calculatorHandle], workspace: calculatorFront),
+            .init(running: [notesHandle, calculatorHandle], workspace: notesFront)
+        ])
+        let launched = try await notes.openWithOutcome(bounds: screenBounds, driver: notesDriver, coordinator: coordinator)
+        XCTAssertFalse(launched.reusedProcess)
+        XCTAssertTrue(launched.content.isUsable)
+        XCTAssertEqual(notesDriver.openCalls.count, 1)
+        XCTAssertTrue(coordinator.isIdle)
+    }
+
+    @MainActor
     func testDeniedAccessibilityStillVerifiesFrontmostWindow() async throws {
         let notes = AppTarget(name: "Notes", bundle: "com.apple.Notes",
                               url: URL(fileURLWithPath: "/System/Applications/Notes.app"))
@@ -374,10 +588,9 @@ final class WorkspaceTargetingTests: XCTestCase {
         driver.axTrusted = false
 
         let outcome = try await notes.openWithOutcome(bounds: screenBounds, driver: driver)
-        if case let .usable(window, menuTitle, controlCount, axVerified) = outcome.content {
+        if case let .usable(window, menuTitle, axVerified) = outcome.content {
             XCTAssertEqual(window.pid, 88)
             XCTAssertNil(menuTitle)
-            XCTAssertEqual(controlCount, 0)
             XCTAssertFalse(axVerified)
         } else {
             XCTFail("Expected usable outcome with accessibilityVerified=false, got \(outcome.content)")

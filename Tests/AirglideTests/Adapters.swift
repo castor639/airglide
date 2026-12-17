@@ -107,6 +107,75 @@ final class Adapters: XCTestCase {
         XCTAssertThrowsError(try ChartData(MacCommand(action: .bar, values: [-2, 7]), previous: source))
     }
 
+    func testChartChangesKeepTheDataAndNameTheKind() throws {
+        var chart = try ChartData(MacCommand(action: .bar, title: "Attendance", labels: ["May", "June"], values: [32, 45]),
+                                  previous: nil)
+        XCTAssertEqual(chart.name, "Bar chart")
+        XCTAssertEqual(chart.previewReply, "Opened a bar chart of Attendance in Preview")
+        let steps: [(words: String, kind: MacCommand.Kind, name: String, reply: String)] = [
+            ("Make it a pie chart", .pie, "Pie chart", "Opened a pie chart of Attendance in Preview"),
+            ("Make it a donut", .donut, "Donut chart", "Opened a donut chart of Attendance in Preview"),
+            ("Make it a pi chart", .pie, "Pie chart", "Opened a pie chart of Attendance in Preview"),
+            ("Back to a bar chart", .bar, "Bar chart", "Opened a bar chart of Attendance in Preview")
+        ]
+        for step in steps {
+            chart = try ChartData(try XCTUnwrap(MacCommand.direct(step.words), step.words), previous: chart)
+            XCTAssertEqual(chart.action, step.kind, step.words)
+            XCTAssertEqual(chart.name, step.name, step.words)
+            XCTAssertEqual(chart.previewReply, step.reply, step.words)
+            XCTAssertEqual(chart.title, "Attendance", step.words)
+            XCTAssertEqual(chart.labels, ["May", "June"], step.words)
+            XCTAssertEqual(chart.values, [32, 45], step.words)
+        }
+    }
+
+    func testPlannerTellsAPieFromADonut() throws {
+        XCTAssertTrue(MacCommand.instructions.contains(#"Pie chart: {"action":"pie","#))
+        XCTAssertTrue(MacCommand.instructions.contains(#"Donut chart: {"action":"donut","#))
+        XCTAssertFalse(MacCommand.instructions.lowercased().contains("donut or pie"))
+
+        // Commands and charts recorded before pies existed still decode as donuts.
+        let recorded = Data(#"{"action":"donut","title":"Visits","labels":["North","South"],"values":[80,20]}"#.utf8)
+        let donut = try JSONDecoder().decode(MacCommand.self, from: recorded)
+        XCTAssertEqual(donut.action, .donut)
+        XCTAssertEqual(try JSONDecoder().decode(ChartData.self, from: recorded).name, "Donut chart")
+        let pieAnswer = try JSONDecoder().decode(MacCommand.self, from: Data(#"{"action":"pie","title":"Visits"}"#.utf8))
+        XCTAssertEqual(pieAnswer.action, .pie)
+        let encoded = try JSONEncoder().encode(pieAnswer)
+        XCTAssertEqual(try JSONDecoder().decode(MacCommand.self, from: encoded).action, .pie)
+
+        // A model that still answers a donut for words that ask for a pie draws a pie with the same data.
+        let pie = donut.roundChart(named: "Show visits as a pie chart: North 80, South 20")
+        XCTAssertEqual(pie.action, .pie)
+        XCTAssertEqual(pie.title, "Visits")
+        XCTAssertEqual(pie.labels, ["North", "South"])
+        XCTAssertEqual(pie.values, [80, 20])
+        XCTAssertEqual(donut.roundChart(named: "make it a pi chart").action, .pie)
+        XCTAssertEqual(donut.roundChart(named: "Make it a pie").action, .pie)
+        XCTAssertEqual(pieAnswer.roundChart(named: "Make it a doughnut").action, .donut)
+        // Words that name a donut, both kinds or neither leave the model's answer as it is.
+        XCTAssertEqual(donut.roundChart(named: "Make a donut chart of visits").action, .donut)
+        XCTAssertEqual(donut.roundChart(named: "Chart the visits").action, .donut)
+        XCTAssertEqual(donut.roundChart(named: "Not a pie, a donut").action, .donut)
+        XCTAssertEqual(pieAnswer.roundChart(named: "Chart the visits").action, .pie)
+        XCTAssertEqual(MacCommand(action: .bar).roundChart(named: "Make it a pie chart").action, .bar)
+        XCTAssertEqual(MacCommand(action: .answer, text: "Pie").roundChart(named: "What is a pie chart?").action, .answer)
+    }
+
+    @MainActor
+    func testPlannerOpensAppsInsteadOfWritingADocument() throws {
+        XCTAssertTrue(MacCommand.instructions.contains(#""action":"open""#))
+        let command = try JSONDecoder().decode(MacCommand.self, from: Data(#"{"action":"open","text":"Calculator"}"#.utf8))
+        XCTAssertEqual(command.action, .open)
+        let calculator = AppEntry(name: "Calculator", bundle: "com.apple.calculator",
+                                  url: URL(fileURLWithPath: "/System/Applications/Calculator.app"),
+                                  aliases: ["calc"], isInstalled: true)
+        let catalog = AppCatalog.merged(installed: [calculator], running: [], known: AppCatalog.builtInKnown)
+        XCTAssertEqual(try MacTools.app("Calculator", catalog: catalog).bundle, "com.apple.calculator")
+        XCTAssertEqual(try MacTools.app("calculator.app", catalog: catalog).bundle, "com.apple.calculator")
+        XCTAssertThrowsError(try MacTools.app(" ", catalog: catalog))
+    }
+
     @MainActor
     func testCalculatorAllowsOnlyArithmetic() throws {
         XCTAssertEqual(try MacTools.expression("97 * 12"), "97*12")

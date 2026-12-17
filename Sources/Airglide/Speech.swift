@@ -8,9 +8,12 @@ protocol Dictation {
                onLevel: @escaping (Double) -> Void,
                onError: @escaping (String) -> Void) async throws
     func stop()
+    /// Whether Apple's servers may recognize speech when this Mac can't.
+    func setServerRecognition(_ allowed: Bool)
 }
 
 extension Dictation {
+    func setServerRecognition(_ allowed: Bool) {}
     func setMuted(_ muted: Bool) {}
     func setLocale(_ locale: Locale?) {}
     func setHostPlayback(_ state: HostPlaybackState) {}
@@ -29,7 +32,11 @@ protocol SpeechBackend: AnyObject {
     func hasMicrophone() -> Bool
     func supportedLocales() -> Set<Locale>
     func supportsOnDeviceRecognition(for locale: Locale) -> Bool
-    func startRecognition(locale: Locale, onEvent: @escaping @Sendable (SpeechRecognitionEvent) -> Void) throws
+    /// Whether Apple's servers can recognize this language now.
+    func supportsServerRecognition(for locale: Locale) -> Bool
+    /// Starts a recognition task. Unless `onDevice` is false, the request requires recognition on this Mac.
+    func startRecognition(locale: Locale, onDevice: Bool,
+                          onEvent: @escaping @Sendable (SpeechRecognitionEvent) -> Void) throws
     func cancelRecognition()
     func setAudioMuted(_ muted: Bool)
     func ensureEngineRunning(sounds: SoundMonitor,
@@ -77,16 +84,30 @@ final class AppleSpeechBackend: SpeechBackend {
         return recognizer.isAvailable && recognizer.supportsOnDeviceRecognition
     }
 
-    func startRecognition(locale: Locale,
+    func supportsServerRecognition(for locale: Locale) -> Bool {
+        SFSpeechRecognizer(locale: locale)?.isAvailable ?? false
+    }
+
+    /// A request for the mic's audio. It requires recognition on this Mac unless `onDevice` is false,
+    /// which only the server recognition setting allows.
+    static func request(onDevice: Bool) -> SFSpeechAudioBufferRecognitionRequest {
+        let stream = SFSpeechAudioBufferRecognitionRequest()
+        stream.requiresOnDeviceRecognition = onDevice
+        stream.shouldReportPartialResults = true
+        return stream
+    }
+
+    func startRecognition(locale: Locale, onDevice: Bool,
                           onEvent: @escaping @Sendable (SpeechRecognitionEvent) -> Void) throws {
-        guard let recognizer = SFSpeechRecognizer(locale: locale),
-              recognizer.isAvailable,
-              recognizer.supportsOnDeviceRecognition else {
+        guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
+            throw UserIssue(onDevice
+                ? "On-device speech is unavailable for \(locale.identifier). Check Speech Recognition access and your dictation language."
+                : "Apple’s speech servers can’t be reached. Check your internet connection, then tap the mic.")
+        }
+        guard !onDevice || recognizer.supportsOnDeviceRecognition else {
             throw UserIssue("On-device speech is unavailable for \(locale.identifier). Check Speech Recognition access and your dictation language.")
         }
-        let stream = SFSpeechAudioBufferRecognitionRequest()
-        stream.requiresOnDeviceRecognition = true
-        stream.shouldReportPartialResults = true
+        let stream = Self.request(onDevice: onDevice)
         let previous = inputStream.withLock { request in
             defer { request = stream }
             return request
@@ -238,6 +259,24 @@ final class Speech: Dictation {
     private var deduplicator = TranscriptDeduplicator()
     private var playbackGate = HostPlaybackGate()
     private var errorPolicy = SpeechErrorPolicy()
+    /// What the setup check reads to name Dictation off before the next try.
+    private let dictation: DictationMemory
+    /// Set once the recognizer has answered on this Mac since listening started, so Dictation is known to be on.
+    private var answered = false
+    /// Set when the on-device recognizer refused because Dictation is off since listening started.
+    private var dictationOffSeen = false
+    /// The server recognition setting. While it is off, every request requires recognition on this Mac.
+    private(set) var serverRecognition = false
+    /// Set when the on-device recognizer refused because Dictation is off and the setting let the same
+    /// turn go to Apple's servers. Cleared when listening stops, so the next start tries this Mac first.
+    private var dictationRefused = false
+    /// False when the active language has no on-device model and the setting lets Apple's servers recognize it.
+    private var localeOnDevice = true
+
+    /// Whether the next request requires recognition on this Mac.
+    var recognizesOnDevice: Bool {
+        !serverRecognition || (localeOnDevice && !dictationRefused)
+    }
     private var typedGuardUntil: ContinuousClock.Instant?
     var typedSwitchGuard: Duration = .milliseconds(350)
 
@@ -255,7 +294,8 @@ final class Speech: Dictation {
          locale: Locale? = nil,
          errorPolicy: SpeechErrorPolicy = SpeechErrorPolicy(),
          deduplicator: TranscriptDeduplicator = TranscriptDeduplicator(),
-         playbackGate: HostPlaybackGate = HostPlaybackGate()) {
+         playbackGate: HostPlaybackGate = HostPlaybackGate(),
+         dictation: DictationMemory = DictationMemory()) {
         self.sounds = sounds
         self.backend = backend
         self.requestedLocale = locale
@@ -263,6 +303,7 @@ final class Speech: Dictation {
         self.errorPolicy = errorPolicy
         self.deduplicator = deduplicator
         self.playbackGate = playbackGate
+        self.dictation = dictation
     }
 
     var hostPlayback: HostPlaybackState { playbackGate.state }
@@ -279,6 +320,7 @@ final class Speech: Dictation {
 
         callbacks = (onText, onLevel, onError)
         active = true
+        shareMicState()
         retryTask?.cancel()
         retryTask = nil
         errorPolicy.reset()
@@ -316,10 +358,45 @@ final class Speech: Dictation {
         retryTask?.cancel()
         retryTask = nil
         callbacks = nil
+        answered = false
+        dictationOffSeen = false
+        dictationRefused = false
+        shareMicState()
         deduplicator.reset()
         errorPolicy.reset()
         backend.stopAll()
         state = .idle
+    }
+
+    /// Tells the setup check what this listening session shows about Dictation, from start() until
+    /// stop(), so it never runs its own recognition beside the mic's.
+    private func shareMicState() {
+        let shown: MicDictation
+        if !active { shown = .idle }
+        else if dictationOffSeen { shown = .refused }
+        else if answered { shown = .heardOnDevice }
+        else { shown = .listening }
+        DictationMemory.mic.withLock { $0 = shown }
+    }
+
+    func setServerRecognition(_ allowed: Bool) {
+        guard serverRecognition != allowed else { return }
+        let wasOnDevice = recognizesOnDevice
+        serverRecognition = allowed
+        dictationRefused = false
+        // Turned off while a request was going to Apple's servers: that request ends at once, and the
+        // next one requires recognition on this Mac again.
+        guard active, !wasOnDevice, !muted, !playbackGate.isAudioGated() else { return }
+        do {
+            _ = try resolveActiveLocale()
+            rotateRecognitionTask()
+        } catch {
+            let message = error.localizedDescription
+            generation = UUID()
+            backend.cancelRecognition()
+            state = .failed(message)
+            callbacks?.onError(message)
+        }
     }
 
     func setMuted(_ muted: Bool) {
@@ -405,11 +482,23 @@ final class Speech: Dictation {
 
     private func resolveActiveLocale() throws -> Locale {
         let supported = backend.supportedLocales()
-        guard let resolved = SpeechLocale.resolve(
+        let resolved: Locale
+        if let onDevice = SpeechLocale.resolve(
             requestedLocale,
             supported: supported,
             onDeviceSupported: { backend.supportsOnDeviceRecognition(for: $0) }
-        ) else {
+        ) {
+            resolved = onDevice
+            localeOnDevice = true
+        } else if serverRecognition, let remote = SpeechLocale.resolve(
+            requestedLocale,
+            supported: supported,
+            onDeviceSupported: { backend.supportsServerRecognition(for: $0) }
+        ) {
+            // No on-device model for this language: the setting lets Apple's servers recognize it.
+            resolved = remote
+            localeOnDevice = false
+        } else {
             let label = requestedLocale?.identifier ?? Locale.current.identifier
             throw UserIssue("On-device speech is unavailable for \(label). Check Speech Recognition access and your dictation language.")
         }
@@ -423,7 +512,7 @@ final class Speech: Dictation {
     private func beginRecognitionTask(locale: Locale) throws {
         let current = UUID()
         generation = current
-        try backend.startRecognition(locale: locale) { [weak self] event in
+        try backend.startRecognition(locale: locale, onDevice: recognizesOnDevice) { [weak self] event in
             Task { @MainActor in
                 self?.handle(event, generation: current)
             }
@@ -503,6 +592,11 @@ final class Speech: Dictation {
             return
         case .emit(let text, let final):
             errorPolicy.recordSuccess()
+            if !answered && recognizesOnDevice {
+                answered = true
+                dictation.recordWorked()
+                shareMicState()
+            }
             if state != .listening { state = .listening }
             callbacks?.onText(text, final)
         }
@@ -510,6 +604,18 @@ final class Speech: Dictation {
 
     private func handleRecognitionError(_ error: Error) {
         guard active, !muted, !deduplicator.isTaskFinalized else { return }
+        if SpeechErrorPolicy.isDictationOff(error) {
+            dictation.recordOff()
+            dictationOffSeen = true
+            shareMicState()
+            if serverRecognition && !dictationRefused {
+                // The setting lets Apple's servers recognize speech while Dictation is off, so this turn
+                // starts again there without the on-device requirement.
+                dictationRefused = true
+                rotateRecognitionTask()
+                return
+            }
+        }
         switch SpeechErrorPolicy.classify(error) {
         case .idleNoSpeech:
             switch deduplicator.accept("", final: true) {

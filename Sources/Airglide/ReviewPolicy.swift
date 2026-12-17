@@ -486,6 +486,12 @@ enum ReviewPolicy {
         let targetLabel = controlName ?? action.message ?? action.text ?? ""
         var category = classifyControlLabel(targetLabel, prompt: context.prompt, appName: context.appName)
 
+        // Closing, quitting or saving with a shortcut changes an app or a file, so it is reviewed as a file or app action.
+        if category == .standardInput, action.action == .key,
+           action.text.flatMap(KeyShortcut.named)?.changesFilesOrApps == true {
+            category = .systemOrExportEffect
+        }
+
         // Check keyboard submission in an outbound messaging/mail app (e.g. Return/Tab on Send).
         if category == .standardInput, action.action == .key,
            let key = action.text?.lowercased(), ["return", "tab"].contains(key) {
@@ -525,14 +531,14 @@ enum ReviewPolicy {
             return .requireReview(request)
         }
 
-        // Standard input: automaticActionsEnabled skips review, otherwise requires review.
+        // Standard input and file or app actions: automaticActionsEnabled skips review, otherwise requires review.
         if context.automaticActionsEnabled {
-            return .allow(notice: nil)
+            return .allow(notice: category == .systemOrExportEffect ? .transientShield(provider: context.provider) : nil)
         }
 
         let actionLabel = controlName.map { "Click “\($0)”" + (context.appName.map { " in \($0)" } ?? "") } ?? action.label
         let request = makeRequest(
-            category: .standardInput,
+            category: category,
             actionLabel: actionLabel,
             context: context,
             shortcutHint: nil,
@@ -555,9 +561,9 @@ enum ReviewPolicy {
 
     static func evaluate(command: MacCommand, context: ReviewContext) -> ReviewDecision {
         switch command.action {
-        case .answer:
+        case .answer, .open:
             return .allow(notice: nil)
-        case .bar, .donut, .document, .reveal:
+        case .bar, .donut, .pie, .document, .reveal:
             // Local file creation / export / Finder reveal:
             // Show transient safety-check shield (SD-40) when automatic or local tools, or require review when manual.
             let changeDescription: String
@@ -566,11 +572,13 @@ enum ReviewPolicy {
                 changeDescription = "Create bar chart “\(command.title ?? "Bar chart")” in ~/Airglide"
             case .donut:
                 changeDescription = "Create donut chart “\(command.title ?? "Donut chart")” in ~/Airglide"
+            case .pie:
+                changeDescription = "Create pie chart “\(command.title ?? "Pie chart")” in ~/Airglide"
             case .document:
                 changeDescription = "Write local note “\(command.title ?? "Notes")” in TextEdit"
             case .reveal:
                 changeDescription = "Open Airglide output folder in Finder"
-            case .calculate, .answer:
+            case .calculate, .open, .answer:
                 changeDescription = command.action.progress
             }
             if context.automaticActionsEnabled || context.provider == .tools || context.provider == .demo {

@@ -121,6 +121,9 @@ struct StatusPresentation: Equatable, Sendable {
     /// What waits on a running assistant. It shows on a line of its own under the caption,
     /// so a caption that wraps never hides it.
     let queue: String?
+    /// The words of the last spoken request, on a line of their own under the caption while the caption
+    /// does not show them, so the user can tell a mishearing from a mistake.
+    let heard: String?
 
     /// The queue line's font size: smaller than the caption's, so the line fits the widest badge.
     static let queueFontSize: CGFloat = 12
@@ -140,7 +143,8 @@ struct StatusPresentation: Equatable, Sendable {
         listening: Bool,
         speaking: Bool,
         synthesizing: Bool,
-        previewing: Bool
+        previewing: Bool,
+        heard: String = ""
     ) -> StatusPresentation {
         let busy = workerRunning || (selected && (previewing || synthesizing))
         let active = busy || (selected && (listening || speaking))
@@ -165,7 +169,8 @@ struct StatusPresentation: Equatable, Sendable {
                 showReview: true,
                 reviewHeading: heading,
                 reviewTarget: target,
-                queue: nil
+                queue: nil,
+                heard: nil
             )
         }
 
@@ -179,7 +184,8 @@ struct StatusPresentation: Equatable, Sendable {
                 showReview: false,
                 reviewHeading: nil,
                 reviewTarget: nil,
-                queue: nil
+                queue: nil,
+                heard: selected ? Self.heardLine(heard, caption: workerError) : nil
             )
         }
 
@@ -217,10 +223,12 @@ struct StatusPresentation: Equatable, Sendable {
         }
 
         let hasTaskProgress = workerRunning && taskCaption != nil
+        let heardWords = selected ? Self.heardLine(heard, caption: caption) : nil
         let showBadge = (selected && !trimmedStatus.isEmpty)
             || showCancellation
             || (folded && active)
             || (!folded && hasTaskProgress)
+            || heardWords != nil
         let showStop = active && (folded || workerRunning)
         let showDismiss = !active && showBadge
 
@@ -233,8 +241,18 @@ struct StatusPresentation: Equatable, Sendable {
             showReview: false,
             reviewHeading: nil,
             reviewTarget: nil,
-            queue: queue
+            queue: queue,
+            heard: heardWords
         )
+    }
+
+    /// "Heard · <words>" for the last spoken request, or nil when there is none or the caption shows its words.
+    static func heardLine(_ heard: String, caption: String) -> String? {
+        let words = TaskCompleteness.words(heard)
+        guard !words.isEmpty else { return nil }
+        let shown = " " + TaskCompleteness.words(caption).joined(separator: " ") + " "
+        guard !shown.contains(" " + words.joined(separator: " ") + " ") else { return nil }
+        return "Heard · " + heard.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func formatTaskCaption(progress: String, title: String) -> String? {

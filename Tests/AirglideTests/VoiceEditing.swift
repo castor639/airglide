@@ -233,4 +233,24 @@ final class VoiceEditing: XCTestCase {
         XCTAssertEqual(MacCommand.direct("Make it a donut chart")?.action, .donut)
         XCTAssertNil(MacCommand.direct("Make it a donut chart with updated numbers"))
     }
+
+    func testChartChangesAskForThePieOrDonutNamed() {
+        // Speech writes pie as "pi" and donut as "doughnut", and a pie or donut is often named without the word chart.
+        for spoken in ["Make it a pie chart", "make it a pie chart.", "Make it a pi chart.", "make it a pie", "Make it a pie-chart",
+                       "Change it to a pie chart", "Turn it into a pie chart", "Make it a pie chart instead", "make it a pie graph"] {
+            XCTAssertEqual(MacCommand.direct(spoken)?.action, .pie, spoken)
+        }
+        for spoken in ["Make it a donut chart", "Make it a donut.", "Make it a doughnut chart", "make it a doughnut",
+                       "Change it to a donut chart", "Change it back to a donut chart"] {
+            XCTAssertEqual(MacCommand.direct(spoken)?.action, .donut, spoken)
+        }
+        for spoken in ["Make it a bar chart", "Change it to a bar chart", "Change it back to a bar chart.", "Back to a bar chart",
+                       "Make it a bar graph again"] {
+            XCTAssertEqual(MacCommand.direct(spoken)?.action, .bar, spoken)
+        }
+        for other in ["Make it a pi", "Make it a bar", "Make it a pie chart with updated numbers", "Pie chart", "a pie",
+                      "Make it a pie chart and a donut", "Make it a line chart"] {
+            XCTAssertNil(MacCommand.direct(other), other)
+        }
+    }
 }

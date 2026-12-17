@@ -184,9 +184,10 @@ struct LiveDiagram: Codable, Equatable, Sendable {
         )
     }
 
+    /// Lays the topics out as a tree: each topic sits centred over the topics under it, and a lone child sits
+    /// straight under its parent. Siblings keep the order they were added in, so a new topic only widens the
+    /// rows it joins and never reorders what is already drawn. Summaries take a row of their own below the tree.
     mutating func relayout() {
-        let grouped = Dictionary(grouping: nodes.indices, by: { nodes[$0].tier })
-        let sortedTiers = grouped.keys.sorted()
         let cardWidth: CGFloat = 196
         let cardHeight: CGFloat = 64
         let hGap: CGFloat = 32
@@ -194,22 +195,78 @@ struct LiveDiagram: Codable, Equatable, Sendable {
         let marginX: CGFloat = 48
         let marginY: CGFloat = 64
 
-        var maxX: CGFloat = 960
-        var maxY: CGFloat = 560
+        let all = nodes
+        let index = Dictionary(uniqueKeysWithValues: all.indices.map { (all[$0].id, $0) })
+        // A topic hangs under its parent unless the parent is missing or the chain of parents loops back on itself.
+        func hasParent(_ node: Int) -> Bool {
+            var seen: Set<Int> = [node]
+            var current = node
+            while let parentID = all[current].parentID, let parent = index[parentID] {
+                guard seen.insert(parent).inserted else { return false }
+                current = parent
+            }
+            return all[node].parentID.flatMap { index[$0] } != nil
+        }
+        let attached = Set(all.indices.filter(hasParent))
+        var children: [Int: [Int]] = [:]
+        for node in all.indices where attached.contains(node) {
+            if let parentID = all[node].parentID, let parent = index[parentID] { children[parent, default: []].append(node) }
+        }
+        let loose = all.indices.filter { !attached.contains($0) }
+        let roots = loose.filter { !all[$0].isSummary || children[$0] != nil }
+        let summaries = loose.filter { all[$0].isSummary && children[$0] == nil }
 
-        for (rowIdx, tier) in sortedTiers.enumerated() {
-            let indices = grouped[tier] ?? []
-            let totalWidth = CGFloat(indices.count) * cardWidth + CGFloat(max(0, indices.count - 1)) * hGap
-            let startX = max(marginX, (960 - totalWidth) / 2)
-            let y = marginY + CGFloat(rowIdx) * (cardHeight + vGap)
-            for (colIdx, nodeIndex) in indices.enumerated() {
-                let x = startX + CGFloat(colIdx) * (cardWidth + hGap)
-                nodes[nodeIndex].frame = CGRect(x: x, y: y, width: cardWidth, height: cardHeight)
-                maxX = max(maxX, x + cardWidth + marginX)
-                maxY = max(maxY, y + cardHeight + marginY)
+        func rowWidth(_ row: [CGFloat]) -> CGFloat {
+            row.reduce(0, +) + CGFloat(max(0, row.count - 1)) * hGap
+        }
+        var widths: [Int: CGFloat] = [:]
+        func width(_ node: Int) -> CGFloat {
+            if let known = widths[node] { return known }
+            let kids = children[node] ?? []
+            let total = max(cardWidth, rowWidth(kids.map(width)))
+            widths[node] = total
+            return total
+        }
+
+        var frames: [Int: CGRect] = [:]
+        var depths: [Int: Int] = [:]
+        func place(_ node: Int, from left: CGFloat, depth: Int) {
+            let span = width(node)
+            frames[node] = CGRect(x: left + (span - cardWidth) / 2, y: marginY + CGFloat(depth) * (cardHeight + vGap),
+                                  width: cardWidth, height: cardHeight)
+            depths[node] = depth
+            let kids = children[node] ?? []
+            var x = left + (span - rowWidth(kids.map(width))) / 2
+            for kid in kids {
+                place(kid, from: x, depth: depth + 1)
+                x += width(kid) + hGap
             }
         }
-        viewport = CGRect(x: 0, y: 0, width: maxX, height: maxY)
+
+        let forest = rowWidth(roots.map(width))
+        let summaryRow = rowWidth(summaries.map { _ in cardWidth })
+        let canvasWidth = max(960, max(forest, summaryRow) + 2 * marginX)
+        var x = (canvasWidth - forest) / 2
+        for root in roots {
+            place(root, from: x, depth: 0)
+            x += width(root) + hGap
+        }
+        let summaryDepth = (depths.values.max() ?? -1) + 1
+        x = (canvasWidth - summaryRow) / 2
+        for summary in summaries {
+            frames[summary] = CGRect(x: x, y: marginY + CGFloat(summaryDepth) * (cardHeight + vGap),
+                                     width: cardWidth, height: cardHeight)
+            depths[summary] = summaryDepth
+            x += cardWidth + hGap
+        }
+
+        for node in nodes.indices {
+            if let frame = frames[node] { nodes[node].frame = frame }
+            if let depth = depths[node] { nodes[node].tier = depth }
+        }
+        let rows = (depths.values.max() ?? -1) + 1
+        let bottom = marginY + CGFloat(rows) * cardHeight + CGFloat(max(0, rows - 1)) * vGap + marginY
+        viewport = CGRect(x: 0, y: 0, width: canvasWidth, height: max(560, bottom))
     }
 
     func excalidrawJSON() throws -> Data {
@@ -376,6 +433,8 @@ struct DiagramArt: View {
             }
         }
         .frame(width: width, height: height)
+        // The diagram is a white page in light and dark mode alike, so its window and its PNG match.
+        .environment(\.colorScheme, .light)
     }
 }
 

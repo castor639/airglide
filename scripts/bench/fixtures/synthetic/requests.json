@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "note": "Synthetic requests for checking the bench tools only. The screens they describe are made up.",
+  "requests": [
+    {
+      "id": "synthetic-click-save",
+      "category": "click",
+      "source": "everyday",
+      "say": "click save",
+      "variants": ["Click save.", "click the save button"],
+      "setup": {"front": "TextEdit", "needs": ["accessibility", "screen", "model"]},
+      "expect": {"input": {"kind": "click", "value": "Save", "app": "TextEdit"}, "calls": 2},
+      "model_expect": {"action": "click", "control": "Save"},
+      "human": "The Save button of the sheet is clicked.",
+      "wrong": "Another button is clicked."
+    },
+    {
+      "id": "synthetic-press-return",
+      "category": "keys",
+      "source": "everyday",
+      "say": "press return",
+      "variants": ["Press return.", "press the return key"],
+      "setup": {"front": "Finder", "needs": ["accessibility", "screen", "model"]},
+      "expect": {"input": {"kind": "key", "value": "return", "app": "Finder"}, "calls": 1},
+      "model_expect": [{"action": "key", "value": "return"}, {"action": "click", "control": "OK"}],
+      "human": "The dialog is confirmed.",
+      "wrong": "The dialog is cancelled or another key is pressed."
+    },
+    {
+      "id": "synthetic-scroll-down",
+      "category": "scroll",
+      "source": "everyday",
+      "say": "scroll down",
+      "variants": ["Scroll down.", "scroll down a bit"],
+      "setup": {"front": "Safari", "needs": ["accessibility", "screen", "model"]},
+      "expect": {"input": {"kind": "scroll", "value": "down", "app": "Safari"}, "calls": 1},
+      "model_expect": {"action": "scroll", "value": "down"},
+      "human": "The page moves down.",
+      "wrong": "The page moves up or a link is clicked."
+    },
+    {
+      "id": "synthetic-type-greeting",
+      "category": "editing",
+      "source": "everyday",
+      "say": "type hello from the bench",
+      "variants": ["Type hello from the bench."],
+      "setup": {"front": "TextEdit", "needs": ["accessibility", "screen", "model"]},
+      "expect": {"input": {"kind": "type", "value": "hello from the bench", "app": "TextEdit"}, "calls": 1},
+      "model_expect": {"action": "type", "value": "hello from the bench"},
+      "human": "The words appear in the document.",
+      "wrong": "Other words are typed."
+    },
+    {
+      "id": "synthetic-answer-question",
+      "category": "answer",
+      "source": "everyday",
+      "say": "what is two plus two",
+      "variants": ["What is two plus two?", "what's two plus two"],
+      "setup": {"needs": ["model"]},
+      "expect": {"reply_contains": ["4"], "calls": 1},
+      "model_expect": {"action": "done"},
+      "human": "The answer 4 is shown.",
+      "wrong": "Anything is done on the desktop."
+    },
+    {
+      "id": "synthetic-tools-switch-app",
+      "category": "apps",
+      "source": "everyday",
+      "say": "switch to calculator",
+      "variants": ["Switch to Calculator."],
+      "setup": {"needs": ["model"]},
+      "expect": {"front_app": "Calculator", "calls": 1},
+      "model_expect": {"action": "open", "value": "Calculator"},
+      "human": "Calculator comes to the front.",
+      "wrong": "Another app opens."
+    }
+  ]
+}

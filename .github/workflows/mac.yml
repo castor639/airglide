@@ -44,6 +44,31 @@ jobs:
           name: Airglide-Mac-${{ matrix.os }}
           path: dist/Airglide-Mac.zip
           if-no-files-found: error
+      # The release workflow's own steps for the disk image, kept with the run. Nothing is tagged or published.
+      - name: Make the candidate disk image
+        if: ${{ !cancelled() && matrix.os == 'macos-15' && (github.ref_name == 'claude/mac-next' || startsWith(github.ref_name, 'claude/mac-release')) }}
+        run: |
+          rm -rf dist/dmg
+          mkdir -p dist/dmg
+          ditto dist/Airglide.app dist/dmg/Airglide.app
+          ln -s /Applications dist/dmg/Applications
+          for attempt in 1 2 3; do
+            hdiutil create -volname Airglide -srcfolder dist/dmg -ov -format UDZO dist/Airglide-Mac.dmg && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 10
+          done
+          hdiutil verify dist/Airglide-Mac.dmg
+          (cd dist && shasum -a 256 Airglide-Mac.dmg Airglide-Mac.zip | tee SHA256SUMS.txt)
+          rm -rf dist/dmg
+      - name: Keep the candidate disk image
+        if: ${{ !cancelled() && matrix.os == 'macos-15' && (github.ref_name == 'claude/mac-next' || startsWith(github.ref_name, 'claude/mac-release')) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Airglide-Mac-candidate
+          path: |
+            dist/Airglide-Mac.dmg
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
       - name: Sweep the pointer over the running app
         if: ${{ !cancelled() }}
         run: ./scripts/pointer-sweep.sh dist/pointer-sweep

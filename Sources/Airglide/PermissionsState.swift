@@ -22,10 +22,10 @@ enum PermissionKind: String, CaseIterable, Identifiable, Equatable {
 
     var detail: String {
         switch self {
-        case .screenRecording: return "See the active window and share screenshots with models using screen context."
+        case .screenRecording: return "See the active window and share screenshots with models using screen context. macOS asks about “screen and audio”; Airglide takes still pictures only and records no audio."
         case .accessibility: return "Click controls, scroll and type inside other apps. Separate from screen visibility."
         case .microphone: return "Optional for voice commands. Skip to use typed prompts."
-        case .speechRecognition: return "Optional on-device Apple transcription for spoken commands."
+        case .speechRecognition: return "Optional Apple transcription for spoken commands, on this Mac unless you allow Apple’s servers in Voice settings."
         }
     }
 
@@ -207,8 +207,14 @@ protocol PermissionClient: AnyObject {
     func requestAccessibility() -> Bool
     func requestScreenRecording() -> Bool
     func openSettings(pane: String)
+    /// Keyboard in System Settings, where Dictation is turned on.
+    func openKeyboardSettings()
     func revealAppInFinder()
     func relaunchApp()
+}
+
+extension PermissionClient {
+    func openKeyboardSettings() {}
 }
 
 final class LivePermissionClient: PermissionClient {
@@ -247,6 +253,15 @@ final class LivePermissionClient: PermissionClient {
             NSWorkspace.shared.open(url)
         }
     }
+
+    func openKeyboardSettings() {
+        if let url = URL(string: Self.keyboardSettingsURL) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// The Keyboard pane of System Settings on macOS 13 and later.
+    static let keyboardSettingsURL = "x-apple.systempreferences:com.apple.Keyboard-Settings.extension"
 
     func revealAppInFinder() {
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
@@ -351,6 +366,11 @@ final class PermissionsCoordinator: ObservableObject {
     func openSettings(for kind: PermissionKind) {
         client.openSettings(pane: kind.settingsPane)
         statusMessage = "Opened System Settings for \(kind.title). Return here or click Refresh after enabling."
+    }
+
+    func openDictationSettings() {
+        client.openKeyboardSettings()
+        statusMessage = "Opened System Settings for Keyboard. Turn on Dictation, then return here or click Refresh."
     }
 
     func revealAppInFinder() {

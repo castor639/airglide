@@ -44,9 +44,13 @@ private final class MockSpeechBackend: SpeechBackend {
         return !onDeviceUnsupported.contains(key)
     }
 
-    func startRecognition(locale: Locale,
+    func supportsServerRecognition(for locale: Locale) -> Bool {
+        true
+    }
+
+    func startRecognition(locale: Locale, onDevice: Bool,
                           onEvent: @escaping @Sendable (SpeechRecognitionEvent) -> Void) throws {
-        guard supportsOnDeviceRecognition(for: locale) else {
+        guard !onDevice || supportsOnDeviceRecognition(for: locale) else {
             throw UserIssue("On-device speech is unavailable for \(locale.identifier).")
         }
         recognitionStarts += 1

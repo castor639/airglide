@@ -275,7 +275,9 @@ enum ProductivityIntent: Equatable, Sendable {
         }
 
         // 8. SD-45 Tab reuse & analytics CSV transfer
-        if let tabQuery = capture(normalized, pattern: #"(?i)^(?:please |can you |could you )?(?:reuse|switch to)(?: the)?(?: existing)?\s+(.+?)\s+tab[.!?]?$"#) {
+        // "Switch to the next tab" names a place among the tabs, not a tab to reuse, so it is no tab query.
+        if let tabQuery = capture(normalized, pattern: #"(?i)^(?:please |can you |could you )?(?:reuse|switch to)(?: the)?(?: existing)?\s+(.+?)\s+tab[.!?]?$"#),
+           !tabPlaces.contains(tabQuery.lowercased()) {
             return .reuseBrowserTab(query: tabQuery)
         }
         if cleaned.range(of: #"^(?:please |can you |could you )?(?:export(?: it| analytics| the analytics)? as a? ?csv|transfer .*?(?:posts|analytics).*?(?:to|into) .+)$"#, options: .regularExpression) != nil {
@@ -286,6 +288,9 @@ enum ProductivityIntent: Equatable, Sendable {
 
         return nil
     }
+
+    private static let tabPlaces: Set<String> = ["next", "previous", "prior", "last", "first", "other", "new", "a new",
+                                                 "another", "left", "right", "same"]
 
     private static func capture(_ text: String, pattern: String) -> String? {
         guard let regex = try? NSRegularExpression(pattern: pattern),

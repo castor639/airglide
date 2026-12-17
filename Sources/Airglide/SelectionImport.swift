@@ -11,12 +11,13 @@ enum SelectionImport: String {
     case analytics = "use selected analytics"
 
     /// The phrase typed or spoken, in any case and with the punctuation a speech recognizer adds.
-    /// Whisper also writes "chart selected table" as "chart select a table".
+    /// Whisper also writes "chart selected table" as "chart select a table". People say "chart the selected table",
+    /// "please chart the selected table" or "make a chart of the selected table" too.
     init?(phrase: String) {
-        let words = CommandPhrase.normalized(phrase)
+        let words = CommandPhrase.normalized(CommandPhrase.droppingClosers(phrase))
         if let exact = SelectionImport(rawValue: words) {
             self = exact
-        } else if words.wholeMatch(of: #/chart select(?:ed)? (?:a |the )?tables?/#) != nil {
+        } else if words.wholeMatch(of: #/(?:(?:please|can you|could you) )?(?:chart|(?:make|draw|create) a (?:bar )?chart (?:of|from)) (?:the |this |my )?select(?:ed)? (?:a |the )?tables?/#) != nil {
             self = .chart
         } else {
             return nil
@@ -25,6 +26,27 @@ enum SelectionImport: String {
 
     static func isEmail(_ value: String) -> Bool {
         value.wholeMatch(of: #/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/#) != nil
+    }
+
+    /// A bar chart of selected rows, each a label and a value. A first row whose value is words without digits
+    /// is the table's heading, such as "Day" and "Visitors": the chart takes the heading over the values as its
+    /// title, the way a spreadsheet names a chart after its one series. Without a heading nothing in the
+    /// selection names the values, so the title stays "Selected table".
+    static func chartCommand(_ rows: [[String]]) throws -> MacCommand {
+        var data = rows
+        var title = "Selected table"
+        if rows.count > 1, let first = rows.first, first.count == 2,
+           first[1].rangeOfCharacter(from: .letters) != nil, first[1].rangeOfCharacter(from: .decimalDigits) == nil {
+            data.removeFirst()
+            title = first[1]
+        }
+        let values = try data.map { row -> Double in
+            guard row.count == 2, !row[0].isEmpty, let number = Double(row[1]) else {
+                throw UserIssue("Select two to eight rows of tab-separated labels and values, with or without a heading row.")
+            }
+            return number
+        }
+        return MacCommand(action: .bar, title: title, labels: data.map { $0[0] }, values: values)
     }
 
     @MainActor
@@ -41,14 +63,7 @@ enum SelectionImport: String {
             tools.configureRecipe(title: "Selected recipe", text: text)
             return "Loaded the selection. Ask to extract the ingredients."
         case .chart:
-            let values = try rows.map { row -> Double in
-                guard row.count == 2, !row[0].isEmpty, let number = Double(row[1]) else {
-                    throw UserIssue("Select two to eight rows of tab-separated labels and values without a heading.")
-                }
-                return number
-            }
-            let command = MacCommand(action: .bar, title: "Selected table",
-                                     labels: rows.map { $0[0] }, values: values)
+            let command = try Self.chartCommand(rows)
             return try await worker.tools.perform(command, display: display) { action in
                 worker.fly(action, in: display.bounds.size)
             }

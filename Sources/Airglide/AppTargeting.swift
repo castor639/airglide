@@ -28,6 +28,15 @@ enum AppResolution: Equatable {
         return nil
     }
 
+    /// True when the answer names no single app outright: no app, several apps, or only part of a name.
+    /// Apps installed since the catalog was read could change it.
+    var isUncertain: Bool {
+        switch self {
+        case .missing, .ambiguous, .resolved(_, .tokenPrefix): return true
+        default: return false
+        }
+    }
+
     var failureIssue: UserIssue? {
         switch self {
         case let .ambiguous(query, candidates):
@@ -67,7 +76,7 @@ struct AppEntry: Equatable, Sendable {
 }
 
 enum WindowContentState: Equatable, Sendable {
-    case usable(window: WindowState, menuTitle: String?, controlCount: Int, accessibilityVerified: Bool)
+    case usable(window: WindowState, menuTitle: String?, accessibilityVerified: Bool)
     case wrongApp(actualName: String, actualBundle: String?, actualWindowTitle: String?)
     case noVisibleWindow
     case loading(reason: String)
@@ -121,6 +130,12 @@ struct AppLaunchOutcome: Equatable {
     let events: [LaunchEvent]
     let reusedProcess: Bool
     let recoveredFromWrongApp: Bool
+
+    /// The same outcome with more events after its own.
+    func adding(_ more: [LaunchEvent]) -> AppLaunchOutcome {
+        AppLaunchOutcome(target: target, handle: handle, content: content, events: events + more,
+                         reusedProcess: reusedProcess, recoveredFromWrongApp: recoveredFromWrongApp)
+    }
 }
 
 @MainActor
@@ -205,6 +220,19 @@ enum AppPromptParser {
         "email", "video", "image", "picture", "screenshot", "chart", "project",
         "draft", "report", "note", "url", "website", "site"
     ]
+
+    /// Last words that name a thing inside an app or on disk, never an app.
+    private static let thingsInApps: Set<String> = [
+        "tab", "tabs", "window", "windows", "menu", "menus", "file", "files", "folder", "folders", "link", "links",
+        "page", "pages", "document", "documents", "button", "dialog", "sidebar", "panel", "downloads", "desktop"
+    ]
+
+    /// True when the words an "open" request names end with a tab, a window, a menu, a file or a link,
+    /// as in "new tab" or "file menu". Used only when no app has that name.
+    static func namesNoApp(_ query: String) -> Bool {
+        guard let last = query.lowercased().split(whereSeparator: { !$0.isLetter }).last else { return false }
+        return thingsInApps.contains(String(last))
+    }
 
     private static let trimChars = CharacterSet.whitespacesAndNewlines
         .union(.punctuationCharacters)
@@ -306,6 +334,25 @@ enum AppPromptParser {
                       isNavigationVerb: matchedVerb.navigation)
     }
 
+    static let stepMarkers = [" and then ", ", then ", ", and ", " then ", " and "]
+
+    /// Splits "open Calculator and add 2 and 2" at its first "and" or "then" when the words before it
+    /// open an app on their own. The rest keeps its wording.
+    static func leadingOpen(_ prompt: String) -> (open: String, rest: String)? {
+        var first: Range<String.Index>?
+        for marker in stepMarkers {
+            guard let found = prompt.range(of: marker, options: .caseInsensitive) else { continue }
+            if let current = first, found.lowerBound > current.lowerBound
+                || (found.lowerBound == current.lowerBound && found.upperBound <= current.upperBound) { continue }
+            first = found
+        }
+        guard let first else { return nil }
+        let open = String(prompt[..<first.lowerBound]).trimmingCharacters(in: trimChars)
+        let rest = String(prompt[first.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rest.isEmpty, parse(open) != nil else { return nil }
+        return (open, rest)
+    }
+
     static func webDestination(for query: String, isNavigationVerb: Bool) -> WebDestination? {
         let trimmed = query.trimmingCharacters(in: trimChars)
         let lower = trimmed.lowercased()
@@ -384,23 +431,106 @@ struct AppCatalog {
     ]
 
     @MainActor private static var cachedInstalled: [AppEntry] = []
+    /// When the kept apps were read, and the app folders' modification dates at that moment.
     @MainActor private static var cacheTime: ContinuousClock.Instant?
+    @MainActor private static var cacheStamp: [String: Date] = [:]
+    @MainActor private static var refreshing: Task<Void, Never>?
+    /// Counts forgotten caches, so a read that started before one is not kept.
+    @MainActor private static var generation = 0
     private static let cacheTTL: Duration = .seconds(30)
+    /// Where the installed apps are read from. Tests replace it.
+    @MainActor static var folders = AppFolders.disk
 
     @MainActor
     static func invalidateCache() {
         cachedInstalled = []
         cacheTime = nil
+        cacheStamp = [:]
+        refreshing = nil
+        generation += 1
+    }
+
+    /// The kept apps with the running ones. Reads the folders first only when no read was kept yet,
+    /// or when apps were added or removed since; an old read is refreshed off the main actor.
+    @MainActor
+    static var live: AppCatalog {
+        if fixedApps != nil { return kept }
+        let now = ContinuousClock.now
+        if cacheTime == nil || folders.stamp(Array(cacheStamp.keys)) != cacheStamp { readFolders(at: now) }
+        refreshIfStale(at: now)
+        return kept
+    }
+
+    /// Installed and running apps that stand in for the ones on this Mac while set, so tests resolve app
+    /// names the same on every Mac. The app leaves this nil.
+    @MainActor static var fixedApps: (installed: [AppEntry], running: [AppEntry])?
+
+    @MainActor
+    private static var kept: AppCatalog {
+        if let fixedApps { return AppCatalog.merged(installed: fixedApps.installed, running: fixedApps.running, known: builtInKnown) }
+        return AppCatalog.merged(installed: cachedInstalled, running: runningApps(), known: builtInKnown)
+    }
+
+    /// Resolves an app request. Words that ask for no app never touch the catalog. The kept apps answer
+    /// at once, after a check of the folders' modification dates. The folders are read once more before
+    /// answering only when apps were added or removed since the kept read, or when the answer names no
+    /// single app outright (no app, several, or only part of a name) and the kept read is older than the
+    /// cache age, so an app installed a moment ago is found at the first try.
+    @MainActor
+    static func resolveLive(_ prompt: String, at now: ContinuousClock.Instant = .now) -> AppResolution {
+        guard AppPromptParser.parse(prompt) != nil else { return .notAnAppRequest }
+        if fixedApps != nil { return kept.resolve(prompt) }
+        if cacheTime == nil || folders.stamp(Array(cacheStamp.keys)) != cacheStamp { readFolders(at: now) }
+        var resolution = kept.resolve(prompt)
+        if resolution.isUncertain, isStale(at: now) {
+            readFolders(at: now)
+            resolution = kept.resolve(prompt)
+        }
+        refreshIfStale(at: now)
+        return resolution
+    }
+
+    /// Reads the folders again off the main actor when the kept read is older than the cache age or none
+    /// was made. Lookups meanwhile answer from the apps already kept.
+    @MainActor
+    static func refreshIfStale(at now: ContinuousClock.Instant = .now) {
+        guard refreshing == nil, isStale(at: now) else { return }
+        let folders = self.folders
+        let started = generation
+        refreshing = Task { @MainActor in
+            let scan = await Task.detached(priority: .utility) { folders.scan() }.value
+            guard AppCatalog.generation == started else { return }
+            AppCatalog.refreshing = nil
+            AppCatalog.keep(scan, at: now)
+        }
+    }
+
+    /// Waits for a refresh started off the main actor.
+    @MainActor
+    static func refreshed() async {
+        await refreshing?.value
     }
 
     @MainActor
-    static var live: AppCatalog {
-        let now = ContinuousClock().now
-        if cacheTime == nil || now - cacheTime! >= cacheTTL {
-            cachedInstalled = scanInstalledApps()
-            cacheTime = now
-        }
-        return AppCatalog.merged(installed: cachedInstalled, running: runningApps(), known: builtInKnown)
+    private static func isStale(at now: ContinuousClock.Instant) -> Bool {
+        guard let cacheTime else { return true }
+        return now - cacheTime >= cacheTTL
+    }
+
+    @MainActor
+    private static func readFolders(at now: ContinuousClock.Instant) {
+        let started = ContinuousClock.now
+        keep(folders.scan(), at: now)
+        Timings.catalogScanned(since: started)
+    }
+
+    /// Keeps a read unless a later one was kept meanwhile.
+    @MainActor
+    private static func keep(_ scan: AppFolders.Scan, at time: ContinuousClock.Instant) {
+        if let cacheTime, cacheTime > time { return }
+        cachedInstalled = scan.apps
+        cacheStamp = scan.stamp
+        cacheTime = time
     }
 
     /// The known apps and the regular apps running now. Apps that are only installed are left out, and so is
@@ -408,7 +538,7 @@ struct AppCatalog {
     /// such as Dock and Siri, whose names end System Settings panes like "Desktop & Dock".
     @MainActor
     static var knownOrRunning: AppCatalog {
-        let running = runningApps().filter { !($0.url?.path.hasPrefix("/System/Library/CoreServices/") ?? false) }
+        let running = (fixedApps?.running ?? runningApps()).filter { !($0.url?.path.hasPrefix("/System/Library/CoreServices/") ?? false) }
         return AppCatalog.merged(installed: [], running: running, known: builtInKnown)
     }
 
@@ -467,6 +597,14 @@ struct AppCatalog {
     @MainActor
     func resolve(_ prompt: String) -> AppResolution {
         guard let parsed = AppPromptParser.parse(prompt) else { return .notAnAppRequest }
+        let resolution = resolve(parsed: parsed)
+        // "Show me the weather in Paris" asks to see something, so it asks for an app only when it names one outright.
+        if parsed.verb == "show me", resolution.isUncertain { return .notAnAppRequest }
+        return resolution
+    }
+
+    @MainActor
+    private func resolve(parsed: AppPromptParser.Parsed) -> AppResolution {
         let query = parsed.query
         let lowerQuery = query.lowercased()
         let normalizedQuery = Self.normalize(query)
@@ -579,8 +717,10 @@ struct AppCatalog {
         }
     }
 
-    private static func scanInstalledApps() -> [AppEntry] {
+    /// Reads every app bundle in the app folders, and the folders' modification dates before each is listed.
+    fileprivate static func scanInstalledApps() -> AppFolders.Scan {
         let fm = FileManager.default
+        var stamp: [String: Date] = [:]
         let homeApps = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
         let roots = [
             URL(fileURLWithPath: "/Applications"),
@@ -614,6 +754,7 @@ struct AppCatalog {
         }
 
         for root in roots {
+            stamp[root.path] = AppFolders.modificationDate(root.path)
             guard let items = try? fm.contentsOfDirectory(
                 at: root,
                 includingPropertiesForKeys: [.isDirectoryKey],
@@ -624,11 +765,13 @@ struct AppCatalog {
                     inspectBundle(at: item)
                 } else if root.path == "/Applications" || root.path == homeApps.path {
                     // Check one subfolder deep for suites like /Applications/Adobe Premiere Pro 2025/
+                    let date = AppFolders.modificationDate(item.path)
                     if let subitems = try? fm.contentsOfDirectory(
                         at: item,
                         includingPropertiesForKeys: nil,
                         options: [.skipsHiddenFiles]
                     ) {
+                        stamp[item.path] = date
                         for sub in subitems where sub.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
                             inspectBundle(at: sub)
                         }
@@ -636,7 +779,31 @@ struct AppCatalog {
                 }
             }
         }
-        return found
+        return AppFolders.Scan(apps: found, stamp: stamp)
+    }
+}
+
+/// The folders apps are installed in. Reading them is the only disk work behind an app request.
+struct AppFolders: Sendable {
+    struct Scan: Sendable {
+        let apps: [AppEntry]
+        /// The modification date of every folder read, which changes when an app is added or removed there.
+        let stamp: [String: Date]
+    }
+
+    /// Reads every installed app.
+    var scan: @Sendable () -> Scan
+    /// The modification dates of these folders now. A folder that is missing has the earliest date.
+    var stamp: @Sendable ([String]) -> [String: Date]
+
+    static let disk = AppFolders(
+        scan: { AppCatalog.scanInstalledApps() },
+        stamp: { paths in Dictionary(uniqueKeysWithValues: paths.map { ($0, AppFolders.modificationDate($0)) }) }
+    )
+
+    static func modificationDate(_ path: String) -> Date {
+        let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.contentModificationDateKey])
+        return values?.contentModificationDate ?? .distantPast
     }
 }
 
@@ -644,55 +811,70 @@ struct AppCatalog {
 final class AppLaunchCoordinator {
     static let shared = AppLaunchCoordinator()
 
-    private final class InFlight {
-        let target: AppTarget
-        var repeatEvents: [LaunchEvent] = []
-        var task: Task<AppLaunchOutcome, Error>?
+    /// The launch in flight for each app, by lower-cased bundle identifier, when it began, and the repeat requests
+    /// that joined it. Plain values only: nothing here holds the task that refers to it.
+    private var launches: [String: Task<AppLaunchOutcome, Error>] = [:]
+    private var launchStarts: [String: ContinuousClock.Instant] = [:]
+    private var joinedEvents: [String: [LaunchEvent]] = [:]
 
-        init(target: AppTarget) {
-            self.target = target
-        }
+    /// True when no launch is in flight and nothing about an earlier one is kept.
+    var isIdle: Bool {
+        launches.isEmpty && launchStarts.isEmpty && joinedEvents.isEmpty
     }
-
-    private var active: [String: InFlight] = [:]
 
     func open(_ target: AppTarget, bounds: CGRect, prompt: String? = nil,
               policy: AppLaunchPolicy = .default, driver: WorkspaceDriver) async throws -> AppLaunchOutcome {
         let key = target.bundle.lowercased()
-        if let existing = active[key], let task = existing.task {
+        // A repeat request joins a launch still within its own time limit. One that was given up on, or whose
+        // Launch Services call never came back, stays out of the way, so no open waits on another open's launch.
+        if let existing = launches[key], !existing.isCancelled, let started = launchStarts[key],
+           ContinuousClock.now - started < policy.timeout + .seconds(2) {
             let repeatEvent = LaunchEvent.repeatRequestObserved(prompt: prompt ?? target.name, whileInFlight: true)
-            existing.repeatEvents.append(repeatEvent)
-            var outcome = try await task.value
-            if !outcome.events.contains(repeatEvent) {
-                outcome = AppLaunchOutcome(
-                    target: outcome.target,
-                    handle: outcome.handle,
-                    content: outcome.content,
-                    events: outcome.events + [repeatEvent],
-                    reusedProcess: outcome.reusedProcess,
-                    recoveredFromWrongApp: outcome.recoveredFromWrongApp
-                )
-            }
-            return outcome
+            joinedEvents[key, default: []].append(repeatEvent)
+            let outcome = try await existing.value
+            return outcome.events.contains(repeatEvent) ? outcome : outcome.adding([repeatEvent])
         }
 
-        let slot = InFlight(target: target)
+        // The task gets its own copies of everything it needs, and refers to nothing that refers back to it.
+        let launchTarget = target
+        let launchBounds = bounds
+        let launchPolicy = policy
+        let launchDriver = driver
         let task = Task<AppLaunchOutcome, Error> { @MainActor in
-            try await Self.performOpen(target: target, bounds: bounds, policy: policy, driver: driver, slot: slot)
+            try await AppLaunchCoordinator.performOpen(target: launchTarget, bounds: launchBounds, policy: launchPolicy,
+                                                       driver: launchDriver)
         }
-        slot.task = task
-        active[key] = slot
-        defer { active.removeValue(forKey: key) }
+        launches[key] = task
+        launchStarts[key] = ContinuousClock.now
+        joinedEvents[key] = []
 
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
+        let outcome: AppLaunchOutcome
+        do {
+            outcome = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+        } catch {
+            _ = endLaunch(key, task)
+            throw error
         }
+        let joined = endLaunch(key, task)
+        return joined.isEmpty ? outcome : outcome.adding(joined)
+    }
+
+    /// Forgets the launch for the key when it is still this task's, and returns the repeat requests that joined it.
+    private func endLaunch(_ key: String, _ task: Task<AppLaunchOutcome, Error>) -> [LaunchEvent] {
+        guard launches[key] == task else { return [] }
+        let joined = joinedEvents[key] ?? []
+        launches[key] = nil
+        launchStarts[key] = nil
+        joinedEvents[key] = nil
+        return joined
     }
 
     private static func performOpen(target: AppTarget, bounds: CGRect, policy: AppLaunchPolicy,
-                                    driver: WorkspaceDriver, slot: InFlight) async throws -> AppLaunchOutcome {
+                                    driver: WorkspaceDriver) async throws -> AppLaunchOutcome {
         var events: [LaunchEvent] = []
         var observedWrongBundle: String?
         var lastWrongSignature: String?
@@ -817,7 +999,7 @@ final class AppLaunchCoordinator {
                     events.append(.recovered(fromBundle: wrong, toBundle: target.bundle, pid: handle.pid))
                     recovered = true
                 }
-                let finalEvents = events + slot.repeatEvents
+                let finalEvents = events
                 return AppLaunchOutcome(
                     target: target,
                     handle: handle,
@@ -867,7 +1049,7 @@ final class AppLaunchCoordinator {
 
             case .existingTabMismatch:
                 recordContent(content)
-                let finalEvents = events + slot.repeatEvents
+                let finalEvents = events
                 return AppLaunchOutcome(
                     target: target,
                     handle: handle,
@@ -951,6 +1133,7 @@ struct LiveWorkspaceDriver: WorkspaceDriver {
               let windows = value as? [AXUIElement] else { return (false, true) }
         let attribute = kAXMinimizedAttribute as CFString
         for window in windows {
+            AXUIElementSetMessagingTimeout(window, 0.2)
             var minimized: CFTypeRef?
             if AXUIElementCopyAttributeValue(window, attribute, &minimized) == .success,
                minimized as? Bool == true {
@@ -1014,7 +1197,6 @@ struct LiveWorkspaceDriver: WorkspaceDriver {
         let axTrusted = AXIsProcessTrusted()
         var menuTitle: String?
         var windowTitle = primary.title
-        var controlCount = 0
 
         if axTrusted {
             let appElement = AXUIElementCreateApplication(primary.pid)
@@ -1023,7 +1205,6 @@ struct LiveWorkspaceDriver: WorkspaceDriver {
             if let axTitle = Self.readFocusedWindowTitle(appElement), !axTitle.isEmpty {
                 windowTitle = axTitle
             }
-            controlCount = Self.countShallowControls(appElement, limit: 24)
         }
 
         if let menuTitle, !menuTitle.isEmpty,
@@ -1050,7 +1231,6 @@ struct LiveWorkspaceDriver: WorkspaceDriver {
         return .usable(
             window: primary,
             menuTitle: menuTitle,
-            controlCount: controlCount,
             accessibilityVerified: axTrusted
         )
     }
@@ -1068,9 +1248,13 @@ struct LiveWorkspaceDriver: WorkspaceDriver {
         guard AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
               let menuBarRef, CFGetTypeID(menuBarRef) == AXUIElementGetTypeID() else { return nil }
         let menuBar = menuBarRef as! AXUIElement
+        // Every element gets the short timeout: one the app does not answer would otherwise hold the main
+        // thread for the system's default of several seconds, on each check while an app is still launching.
+        AXUIElementSetMessagingTimeout(menuBar, 0.15)
         var childrenRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &childrenRef) == .success,
               let children = childrenRef as? [AXUIElement], children.count > 1 else { return nil }
+        AXUIElementSetMessagingTimeout(children[1], 0.15)
         var titleRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(children[1], kAXTitleAttribute as CFString, &titleRef) == .success else {
             return nil
@@ -1086,44 +1270,12 @@ struct LiveWorkspaceDriver: WorkspaceDriver {
         }
         guard let windowRef, CFGetTypeID(windowRef) == AXUIElementGetTypeID() else { return nil }
         let window = windowRef as! AXUIElement
+        AXUIElementSetMessagingTimeout(window, 0.15)
         var titleRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef) == .success else {
             return nil
         }
         return titleRef as? String
-    }
-
-    private static func countShallowControls(_ appElement: AXUIElement, limit: Int) -> Int {
-        var windowRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowRef) == .success,
-              let windowRef, CFGetTypeID(windowRef) == AXUIElementGetTypeID() else { return 0 }
-        let root = windowRef as! AXUIElement
-        var queue: [(AXUIElement, Int)] = [(root, 0)]
-        var visited = 0
-        var interactive = 0
-        let roles: Set<String> = [
-            kAXButtonRole as String, kAXTextFieldRole as String, kAXTextAreaRole as String,
-            kAXCheckBoxRole as String, kAXRadioButtonRole as String, kAXPopUpButtonRole as String,
-            kAXMenuButtonRole as String, kAXSliderRole as String, "AXLink", "AXTab"
-        ]
-        while !queue.isEmpty && visited < limit {
-            let (node, depth) = queue.removeFirst()
-            visited += 1
-            var roleRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleRef) == .success,
-               let role = roleRef as? String, roles.contains(role) {
-                interactive += 1
-            }
-            guard depth < 3 else { continue }
-            var childrenRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-               let children = childrenRef as? [AXUIElement] {
-                for child in children.prefix(8) where queue.count + visited < limit {
-                    queue.append((child, depth + 1))
-                }
-            }
-        }
-        return interactive
     }
 
     private static func menuClearlyMismatches(menuTitle: String, targetName: String) -> Bool {

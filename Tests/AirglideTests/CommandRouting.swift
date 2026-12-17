@@ -2,6 +2,20 @@ import AppKit
 import XCTest
 @testable import Airglide
 
+/// A second display next to the main one, for a side desk that draws no panel.
+@MainActor
+private struct OtherScreen: DisplayTopologyProviding, PrimaryFocusProbing {
+    static let primary = DisplayDescriptor(id: 100, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900),
+                                           frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true)
+    static let secondary = DisplayDescriptor(id: 200, bounds: CGRect(x: 1440, y: 0, width: 1920, height: 1080),
+                                             frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080))
+
+    func currentTopology() -> DisplayTopology { DisplayTopology(displays: [Self.primary, Self.secondary]) }
+    func frontmostApp() -> PrimaryFocusSnapshot {
+        PrimaryFocusSnapshot(pid: 4242, bundleIdentifier: "com.apple.TextEdit", localizedName: "TextEdit")
+    }
+}
+
 final class CommandRouting: XCTestCase {
     @MainActor
     func testHistoryRequiresReviewBeforeDisplayingEarlierPrompts() async throws {
@@ -109,13 +123,14 @@ final class CommandRouting: XCTestCase {
     func testConversationToolsRespectWorkerAndReviewBoundaries() async throws {
         let session = Session(desktop: Desktop(screen: try XCTUnwrap(NSScreen.main)))
         session.launchSettings = Settings()
+        session.current.editor.drawings = .offScreen()
         session.submit("draw what we talk about in a graphical way, live")
         await session.current.task?.value
         XCTAssertNil(session.current.error)
         let first = session.current
         session.submit("add to diagram: Network under Speed", spoken: true)
         await first.task?.value
-        XCTAssertTrue(session.reply?.text.contains("Updated live diagram") == true, session.status)
+        XCTAssertEqual(session.reply?.text, "Added Speed, with Network under it.", session.status)
         session.submit("Meanwhile, can you hear me?")
         XCTAssertFalse(session.current === first)
         XCTAssertTrue(session.current.visual.diagram.nodes.isEmpty)
@@ -167,7 +182,8 @@ final class CommandRouting: XCTestCase {
 
         let worker = Worker()
         for spoken in ["Chart selected table.", "chart  selected table", "Chart selected table!", "Chart select a table",
-                       "chart select the table.", "Chart selected tables?", "chart select table", "chart selected table:"] {
+                       "chart select the table.", "Chart selected tables?", "chart select table", "chart selected table:",
+                       "chart the selected table", "chart selected table now"] {
             XCTAssertEqual(SelectionImport(phrase: spoken), .chart, spoken)
             guard case .selection(.chart)? = ConversationTool(spoken, current: worker, spoken: true) else {
                 return XCTFail("Expected the chart selection for \(spoken)")
@@ -176,7 +192,7 @@ final class CommandRouting: XCTestCase {
         XCTAssertEqual(SelectionImport(phrase: "Use selected contacts."), .contacts)
         XCTAssertEqual(SelectionImport(phrase: "use selected  calendar;"), .calendar)
         XCTAssertEqual(SelectionImport(phrase: "Use selected recipe,"), .recipe)
-        for other in ["chart selected", "chart the selected table", "use selected", "chart selected table now"] {
+        for other in ["chart selected", "use selected", "chart the selected text", "chart selected table and email it"] {
             XCTAssertNil(SelectionImport(phrase: other), other)
         }
 
@@ -188,6 +204,75 @@ final class CommandRouting: XCTestCase {
             session.submit(spoken, spoken: true)
             XCTAssertEqual(session.status, "Choose a reply first.", spoken)
         }
+    }
+
+    @MainActor
+    func testSpokenChartChangesReachTheChartWithoutAModel() async throws {
+        let session = Session(desktop: Desktop(screen: try XCTUnwrap(NSScreen.main)))
+        defer { session.stop() }
+        session.launchSettings = Settings()
+        // With no chart drawn yet, each change reaches the chart tool, which says how to make one, and nothing else takes it.
+        for spoken in ["Make it a pie chart.", "Make it a pi chart", "make it a pie", "Turn it into a pie chart",
+                       "Make it a donut.", "Make it a doughnut chart", "Change it back to a bar chart.", "Back to a bar chart"] {
+            session.submit(spoken, spoken: true)
+            for _ in 0..<300 where session.current.running { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNil(session.pending, spoken)
+            XCTAssertEqual(session.current.error, "Select a table and say “chart selected table” first.", spoken)
+        }
+    }
+
+    /// Waits while the request runs, until it finishes or asks for a review.
+    @MainActor
+    private func settle(_ session: Session) async throws {
+        for _ in 0..<300 where session.current.running && session.pending == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @MainActor
+    func testBuiltInCommandsRunAfterReviewUnderACloudModelWithoutAskingIt() async throws {
+        let session = Session(desktop: Desktop(screen: try XCTUnwrap(NSScreen.main)))
+        defer { session.stop() }
+        // A fresh cloud profile, with screen context and actions off. Its endpoint is invalid, so a model call fails.
+        session.launchSettings = Settings(provider: .chat, endpoint: "invalid", model: "text")
+
+        // With nothing made yet, a chart change and "show my files" each answer at once, without a review.
+        for (words, line) in [("Make it a pie chart.", "Select a table and say “chart selected table” first."),
+                              ("Show my files", "Create a chart, document, diagram or clock first.")] {
+            session.submit(words, spoken: true)
+            try await settle(session)
+            XCTAssertNil(session.pending, words)
+            XCTAssertEqual(session.current.error, line, words)
+        }
+        session.submit("Calculate 84*36")
+        try await settle(session)
+        XCTAssertNil(session.pending)
+        XCTAssertEqual(session.reply?.text, "84*36 = 3024")
+
+        // A chart drawn on a side desk that shows no panel, as "chart selected table" would draw it in Preview.
+        let tools = session.current.tools
+        let screens = OtherScreen()
+        let side = SideDesk(OtherScreen.secondary.desktop, topologyProvider: screens, focusProbe: screens, renderPanel: false)
+        let table = MacCommand(action: .bar, title: "Selected table", labels: ["North", "South"], values: [12, 18])
+        _ = try await tools.perform(table, display: OtherScreen.secondary.desktop, side: side) { _ in }
+        let saved = try XCTUnwrap(tools.lastSavedFile)
+        defer { try? FileManager.default.removeItem(at: saved.deletingLastPathComponent()) }
+
+        // Each built-in command now waits for its review instead of going to the model. Dismissed, it saves nothing.
+        for (words, review) in [("Make it a pie chart.", "Drawing chart in Preview"), ("Make it a donut", "Drawing chart in Preview"),
+                                ("Back to a bar chart", "Drawing chart in Preview"), ("Show my files", "Opening files in Finder"),
+                                ("Write a note saying Lunch at noon", "Writing in TextEdit")] {
+            session.submit(words, spoken: true)
+            try await settle(session)
+            XCTAssertEqual(session.pending?.message, review, words)
+            XCTAssertNil(session.current.error, words)
+            let task = session.current.task
+            session.denyReview()
+            await task?.value
+            XCTAssertNil(session.pending, words)
+            XCTAssertEqual(tools.lastSavedFile, saved, words)
+        }
+        XCTAssertEqual(try JSONDecoder().decode(ChartData.self, from: Data(tools.context.utf8)).action, .bar)
     }
 
     @MainActor

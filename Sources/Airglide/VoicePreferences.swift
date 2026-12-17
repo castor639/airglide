@@ -87,6 +87,11 @@ struct VoicePreferences: View {
                         Label("Preview voice", systemImage: "play.fill")
                     }
                 }.disabled(remove)
+                Section("Listening") {
+                    Toggle("Use Apple’s servers when speech can’t be recognized on this Mac", isOn: $settings.serverRecognition)
+                    Text(VoiceSettings.serverRecognitionNote)
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
             .formStyle(.grouped)
             .disabled(operation != nil)

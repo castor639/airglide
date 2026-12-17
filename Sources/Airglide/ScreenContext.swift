@@ -585,8 +585,9 @@ struct TargetQuery: Equatable, Sendable {
         }
 
         // 1. Locate / guidance queries (SD-66: "Where is the Subscribe button on the show's YouTube page?")
-        let locatePattern = #"(?i)^(?:(?:please|can you|could you) )?(?:where is|where’s|where's|find|locate|show me|point to|highlight) (?:the )?(.+?)(?: button| control)?(?: (?:on|in) (.+?))?[?!.]*$"#
-        if let match = trimmed.wholeMatch(of: try! Regex(locatePattern)),
+        // "Where is the Save button please" asks for Save, as a click does. Labels such as "No thanks" keep their words.
+        let located = CommandPhrase.droppingClosers(trimmed, keeping: ["thanks", "thank you", "now"])
+        if let match = located.wholeMatch(of: Self.locatePattern),
            let rawTarget = match[1].substring {
             let cleaned = Self.stripQuotes(String(rawTarget))
             guard !cleaned.isEmpty, cleaned.count <= 80 else { return nil }
@@ -605,8 +606,7 @@ struct TargetQuery: Equatable, Sendable {
         }
 
         // 2. Ordinal / contextual list selection (SD-11: "The first one", "Click the second contact", "pick the last suggestion")
-        let ordinalPattern = #"(?i)^(?:(?:please|can you|could you) )?(?:(?:click|select|pick|choose|tap|open) (?:on )?)?(?:the )?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|last|top|bottom)(?: (one|contact|suggestion|item|result|option|row|entry|match|chip|tab|link|button))?(?: in (.+?))?[?!.]*$"#
-        if let match = trimmed.wholeMatch(of: try! Regex(ordinalPattern)),
+        if let match = trimmed.wholeMatch(of: Self.ordinalPattern),
            let rawOrdinal = match[1].substring {
             let token = rawOrdinal.lowercased()
             let kind = match[2].substring.map { $0.lowercased() }
@@ -663,10 +663,14 @@ struct TargetQuery: Equatable, Sendable {
         return nil
     }
 
+    // Built once: every request is checked against them, some more than once.
+    private static let locatePattern = try! Regex(#"(?i)^(?:(?:please|can you|could you) )?(?:where is|where’s|where's|find|locate|show me|point to|highlight) (?:the )?(.+?)(?: button| control)?(?: (?:on|in) (.+?))?[?!.]*$"#)
+    private static let ordinalPattern = try! Regex(#"(?i)^(?:(?:please|can you|could you) )?(?:(?:click|select|pick|choose|tap|open) (?:on )?)?(?:the )?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|last|top|bottom)(?: (one|contact|suggestion|item|result|option|row|entry|match|chip|tab|link|button))?(?: in (.+?))?[?!.]*$"#)
+    private static let ordinalLabelPattern = try! Regex(#"^(?:the )?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|last)(?: (?:one|contact|suggestion|item|result|option|row|entry|match|chip))?$"#)
+
     static func parseOrdinalLabel(_ raw: String) -> Ordinal? {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let pattern = #"^(?:the )?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|last)(?: (?:one|contact|suggestion|item|result|option|row|entry|match|chip))?$"#
-        guard let match = cleaned.wholeMatch(of: try! Regex(pattern)),
+        guard let match = cleaned.wholeMatch(of: Self.ordinalLabelPattern),
               let token = match[1].substring else { return nil }
         switch token {
         case "first", "1st": return .index(1)

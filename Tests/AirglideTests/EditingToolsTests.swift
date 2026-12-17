@@ -288,7 +288,7 @@ final class EditingToolsTests: XCTestCase {
 
         let tools = EditingTools(outputDirectory: tempDir)
         let drawn = try await tools.perform("Draw clock", display: display)
-        XCTAssertTrue(drawn.contains("Drew editable clock"), drawn)
+        XCTAssertTrue(drawn.hasPrefix("Drew a clock showing "), drawn)
         XCTAssertGreaterThan(tools.vector.inspectClock().numeralCount, 0)
 
         for spoken in ["Set the clock to 10/10", "Set the clock to 10/10.", "set the clock to 10/10 am"] {
@@ -309,6 +309,45 @@ final class EditingToolsTests: XCTestCase {
         XCTAssertEqual(tools.savedFile?.pathExtension, "svg")
         _ = try await tools.perform("Add fine ticks", display: display)
         XCTAssertNil(tools.savedFile)
+    }
+
+    @MainActor
+    func testClockRepliesSayWhatChangedInPlainWords() async throws {
+        let display = try testDesktop()
+        let tools = EditingTools(outputDirectory: tempDir)
+        tools.secondsHandStepInterval = .zero
+
+        let drawn = try await tools.perform("Please draw an analog clock.", display: display)
+        let shown = try XCTUnwrap(tools.vector.state.clockTime())
+        XCTAssertEqual(drawn, "Drew a clock showing \(shown).")
+        var reply = try await tools.perform("Set the clock to 1010.", display: display)
+        XCTAssertEqual(reply, "Set the clock to 10:10.")
+        reply = try await tools.perform("Set clock to 12:05:30", display: display)
+        XCTAssertEqual(reply, "Set the clock to 12:05:30.")
+        reply = try await tools.perform("Set clock to 0:00", display: display)
+        XCTAssertEqual(reply, "Set the clock to 12:00.")
+        reply = try await tools.perform("Add fine ticks around the clock.", display: display)
+        XCTAssertEqual(reply, "Added 60 fine ticks around the clock.")
+        // One step reads as one step.
+        reply = try await tools.perform("Move the seconds hand 1", display: display)
+        XCTAssertEqual(reply, "Moved the seconds hand 1 step.")
+        reply = try await tools.perform("Verify clock", display: display)
+        XCTAssertEqual(reply, "Untitled.svg is not saved yet.")
+        reply = try await tools.perform("Save the clock as meridian.", display: display)
+        XCTAssertEqual(reply, "Saved Meridian.svg.")
+        reply = try await tools.perform("Verify clock", display: display)
+        XCTAssertEqual(reply, "Meridian.svg matches the saved file.")
+        reply = try await tools.perform("Undo", display: display)
+        XCTAssertEqual(reply, "Undid the last drawing change.")
+
+        // The time is read from the hands, down to each hand's own unit.
+        var state = VectorDocumentState()
+        XCTAssertNil(state.clockTime())
+        let document = VectorDocument()
+        try document.drawAnalogClock(hour: 23, minute: 59, second: 59)
+        state = document.state
+        XCTAssertEqual(state.clockTime(), "11:59")
+        XCTAssertEqual(state.clockTime(withSeconds: true), "11:59:59")
     }
 
     @MainActor
@@ -346,6 +385,7 @@ final class EditingToolsTests: XCTestCase {
     func testThePhotoAndClockSavesAreNoMovieExport() async throws {
         let display = try testDesktop()
         let worker = Worker()
+        worker.editor.drawings = .offScreen()
         worker.editor.outputDirectory = tempDir
         func run(_ request: String) async throws -> String {
             guard case .editing? = ConversationTool(request, current: worker, spoken: true) else {
@@ -385,10 +425,11 @@ final class EditingToolsTests: XCTestCase {
         tools.secondsHandStepInterval = .milliseconds(10)
 
         let squareReply = try await tools.perform("Make a new square document 675", display: display)
-        XCTAssertTrue(squareReply.contains("675x675"))
+        XCTAssertEqual(squareReply, "Made a new square document, 675 by 675 points.")
 
         let drawReply = try await tools.perform("Could you draw a clock", display: display)
-        XCTAssertTrue(drawReply.contains("12 numerals"))
+        XCTAssertTrue(drawReply.hasPrefix("Drew a clock showing "), drawReply)
+        XCTAssertEqual(tools.vector.inspectClock().numeralCount, 12)
 
         _ = try await tools.perform("Set clock to 11:08", display: display)
         let inspection = tools.vector.inspectClock()
@@ -400,7 +441,7 @@ final class EditingToolsTests: XCTestCase {
 
         // Save and verify reopened SVG
         let saveReply = try await tools.perform("Save clock as Swiss Railway Clock", display: display)
-        XCTAssertTrue(saveReply.contains("Swiss Railway Clock.svg"))
+        XCTAssertEqual(saveReply, "Saved Swiss Railway Clock.svg.")
         XCTAssertFalse(tools.vector.isModified)
 
         // SD-36: Add fine ticks and run 9 timed seconds-hand edits
@@ -408,7 +449,7 @@ final class EditingToolsTests: XCTestCase {
         XCTAssertEqual(tools.vector.inspectClock().fineTickCount, 60)
 
         let moveReply = try await tools.perform("Can you move the seconds hand?", display: display)
-        XCTAssertTrue(moveReply.contains("9 steps"))
+        XCTAssertEqual(moveReply, "Moved the seconds hand 9 steps.")
         XCTAssertTrue(tools.vector.isModified)
         XCTAssertTrue(tools.vector.displayTitle.hasSuffix("*"))
         XCTAssertEqual(tools.vector.state.selectedID, "second-hand")
@@ -416,7 +457,7 @@ final class EditingToolsTests: XCTestCase {
 
         // Reopen saved file separately -> reports unsaved local edits honestly
         let verifyReply = try await tools.perform("Reopen clock", display: display)
-        XCTAssertTrue(verifyReply.contains("local document has newer unsaved edits"))
+        XCTAssertEqual(verifyReply, "Swiss Railway Clock.svg is saved, but the newest changes are not.")
 
         // Cancellation during timed movement stops promptly and preserves modified marker & selection
         tools.secondsHandStepInterval = .milliseconds(80)

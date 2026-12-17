@@ -76,7 +76,8 @@ struct Controls: View {
             listening: session.listening,
             speaking: session.speaking,
             synthesizing: session.synthesizing,
-            previewing: session.previewing
+            previewing: session.previewing,
+            heard: session.lastHeard
         )
     }
 
@@ -373,7 +374,8 @@ struct Controls: View {
             return ceil((text as NSString).size(withAttributes: attributes).width)
         }
         let queue = presentation.queue.map { width($0, size: StatusPresentation.queueFontSize) } ?? 0
-        return min(340, max(120, worker.availableSize.width - 100), max(width(caption, size: 14), queue) + 5)
+        let heard = presentation.heard.map { width($0, size: StatusPresentation.queueFontSize) } ?? 0
+        return min(340, max(120, worker.availableSize.width - 100), max(width(caption, size: 14), queue, heard) + 5)
     }
 
     @ViewBuilder
@@ -425,17 +427,28 @@ struct Controls: View {
                     .accessibilityLabel("Allow once")
                 StopButton(size: 19, action: denyReview)
             } else {
-                answer
-                    .contentTransition(.identity)
-                    .id(session.listening && !session.status.isEmpty ? "transcript" : caption)
-                    .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.08).delay(0.11)),
-                                            removal: .identity))
+                VStack(alignment: .leading, spacing: 2) {
+                    answer
+                        .contentTransition(.identity)
+                        .id(session.listening && !session.status.isEmpty ? "transcript" : caption)
+                        .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.08).delay(0.11)),
+                                                removal: .identity))
+                    // What was heard stays readable under every caption that follows it, outside the caption's fade.
+                    if let heard = presentation.heard {
+                        Text(heard).font(.system(size: StatusPresentation.queueFontSize, weight: .medium))
+                            .lineLimit(2).truncationMode(.tail)
+                            .frame(width: captionWidth, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 if presentation.showStop {
                     StopButton(size: 19, action: stop)
                         .transition(.identity)
                 } else if presentation.showDismiss {
                     Button {
-                        if selected { session.status = "" }
+                        if selected {
+                            session.status = ""
+                            session.lastHeard = ""
+                        }
                         if worker.status == .cancelled { worker.progress = "" }
                         worker.error = nil
                         worker.clearCursor()

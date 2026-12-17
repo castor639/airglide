@@ -428,13 +428,20 @@ final class ProfileSetupModel: ObservableObject {
         return updated
     }
 
+    /// The line under the actions switch: what it does, or why requests to act will stop.
+    static func actionsNote(allowActions: Bool) -> String {
+        allowActions
+            ? "Airglide can press keys, type and press listed controls in the front app, even without screen context. It needs Accessibility."
+            : "Actions are off for this model, so it can only answer. Requests to act will say so."
+    }
+
     func permissionWarnings(for snapshot: PermissionSnapshot) -> [String] {
         guard draft.settings.provider != .tools else { return [] }
         var warnings: [String] = []
         if draft.settings.usesScreen && !snapshot.screenRecording {
             warnings.append("Screen Recording is off — Airglide will send text-only requests until enabled in Permissions.")
         }
-        if draft.settings.usesScreen && draft.settings.allowActions && !snapshot.accessibility {
+        if draft.settings.allowActions && !snapshot.accessibility {
             warnings.append("Accessibility is off — desktop clicks and typing are paused until enabled in Permissions.")
         }
         return warnings

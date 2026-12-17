@@ -21,6 +21,9 @@ struct VoiceSettings: Codable, Equatable {
     var mode: SpeechSelectionMode = .allReplies
     var voiceName = ""
     var fallbackToLocalSpeech = false
+    /// Lets Apple's servers recognize spoken commands when this Mac can't: Dictation is off, or the
+    /// language has no on-device model. Off unless the person turns it on, so audio stays on the Mac.
+    var serverRecognition = false
 
     static func load(from defaults: UserDefaults = .standard) -> Self {
         guard let data = defaults.data(forKey: storageKey),
@@ -38,6 +41,9 @@ struct VoiceSettings: Codable, Equatable {
             id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
     }
 
+    /// What turning on serverRecognition sends, and when.
+    static let serverRecognitionNote = "Off by default. With this on, what you say is sent to Apple for recognition whenever Dictation is off or your language can’t be recognized on this Mac."
+
     func normalized() -> VoiceSettings {
         var copy = self
         copy.voiceID = voiceID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -49,7 +55,7 @@ struct VoiceSettings: Codable, Equatable {
 
 extension VoiceSettings {
     private enum CodingKeys: String, CodingKey {
-        case enabled, voiceID, model, mode, voiceName, fallbackToLocalSpeech
+        case enabled, voiceID, model, mode, voiceName, fallbackToLocalSpeech, serverRecognition
     }
 
     init(from decoder: Decoder) throws {
@@ -61,6 +67,7 @@ extension VoiceSettings {
         mode = try container.decodeIfPresent(SpeechSelectionMode.self, forKey: .mode) ?? defaults.mode
         voiceName = try container.decodeIfPresent(String.self, forKey: .voiceName) ?? defaults.voiceName
         fallbackToLocalSpeech = try container.decodeIfPresent(Bool.self, forKey: .fallbackToLocalSpeech) ?? defaults.fallbackToLocalSpeech
+        serverRecognition = try container.decodeIfPresent(Bool.self, forKey: .serverRecognition) ?? defaults.serverRecognition
     }
 }
 
@@ -80,8 +87,9 @@ protocol LocalSpeechPlaying {
 }
 
 struct ElevenLabs: SpeechSynthesizing, Sendable {
-    static func load() async throws -> ElevenLabs {
-        try ElevenLabs(key: Vault.read(account: VoiceSettings.account))
+    /// The saved key is read once and then kept in memory, like a model's key.
+    static func load(keys: KeyMemory = .shared) async throws -> ElevenLabs {
+        try ElevenLabs(key: keys.read(account: VoiceSettings.account))
     }
 
     struct Voice: Decodable, Identifiable, Equatable, Sendable {

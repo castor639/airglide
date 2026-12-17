@@ -426,6 +426,22 @@ struct SpeechErrorPolicy {
         self.backoffDurations = backoffDurations
     }
 
+    /// What to do when Apple's on-device recognizer refuses because Dictation is off.
+    static let dictationOffMessage = "Dictation is off. Turn it on in System Settings, under Keyboard, then tap the mic."
+
+    /// Apple's on-device recognizer answers "Siri and Dictation are disabled" with this domain and code,
+    /// while its availability flags still say it is ready.
+    static func isDictationOff(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == "kLSRErrorDomain" && nsError.code == 201
+    }
+
+    /// An error with no known cause, named by its domain and code so it can be reported.
+    static func unknownErrorMessage(_ error: Error) -> String {
+        let nsError = error as NSError
+        return "Speech recognition stopped (\(nsError.domain) \(nsError.code)). Tap the mic to retry."
+    }
+
     static func classify(_ error: Error) -> SpeechErrorClass {
         if error is CancellationError { return .cancelled }
         if let issue = error as? UserIssue {
@@ -450,7 +466,10 @@ struct SpeechErrorPolicy {
         if nsError.domain == "SFSpeechErrorDomain" || nsError.domain == "com.apple.Speech" {
             return .transient
         }
-        return .fatal("Speech ended. Tap the mic to retry.")
+        if isDictationOff(error) {
+            return .fatal(dictationOffMessage)
+        }
+        return .fatal(unknownErrorMessage(error))
     }
 
     mutating func recordSuccess() {

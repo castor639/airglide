@@ -1,0 +1,16 @@
+{
+  "note": "Canned replies for model_stub.py. The first entry in replies whose match text is part of the spoken request, or whose id is the request id, is used; otherwise default, or default_tools for the Mac tools planner. Delays are simulated.",
+  "usage_note": "Every token count in this file is made up, not measured.",
+  "usage": {"note": "made up", "prompt_tokens": 1500, "completion_tokens": 24},
+  "default": {"content": "{\"action\":\"done\",\"message\":\"Stub reply\"}"},
+  "default_tools": {"content": "{\"action\":\"answer\",\"text\":\"Stub reply\"}"},
+  "replies": [],
+  "examples": [
+    {"match": "click save", "content": "{\"action\":\"click\",\"control\":3}", "delay_ms": 800},
+    {"match": "press return", "content": "```json\n{\"action\":\"key\",\"text\":\"return\"}\n```"},
+    {"match": "type hello", "refusal": "I can't help with that."},
+    {"match": "scroll down", "content": "{\"action\":\"scroll\",\"x\":0.5,\"y\":0.5,\"pixels\":-400}", "finish_reason": "length"},
+    {"match": "open calculator", "status": 429, "retry_after": 1, "times": 1},
+    {"id": "some-request-id", "content": "{\"action\":\"done\",\"message\":\"4\"}", "usage": {"note": "made up", "prompt_tokens": 900, "completion_tokens": 12, "completion_tokens_details": {"reasoning_tokens": 0}}}
+  ]
+}

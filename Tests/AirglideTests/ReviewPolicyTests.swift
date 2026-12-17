@@ -251,6 +251,28 @@ final class ReviewPolicyTests: XCTestCase {
         XCTAssertFalse(req.dataBoundary.isTransientBanner)
     }
 
+    func testPieAndDonutChartsAreReviewedUnderTheirOwnNames() {
+        let manualCloud = ReviewContext(prompt: "Make it a pie chart", provider: .chat, automaticActionsEnabled: false)
+        let expected: [(command: MacCommand, change: String)] = [
+            (MacCommand(action: .pie, title: "Visits"), "Create pie chart “Visits” in ~/Airglide"),
+            (MacCommand(action: .pie), "Create pie chart “Pie chart” in ~/Airglide"),
+            (MacCommand(action: .donut, title: "Visits"), "Create donut chart “Visits” in ~/Airglide"),
+            (MacCommand(action: .donut), "Create donut chart “Donut chart” in ~/Airglide")
+        ]
+        for (command, change) in expected {
+            guard case .requireReview(let request) = ReviewPolicy.evaluate(command: command, context: manualCloud) else {
+                return XCTFail("Expected a review for \(change)")
+            }
+            XCTAssertEqual(request.proposedChange, change)
+            XCTAssertEqual(request.actionLabel, "Drawing chart in Preview")
+        }
+        let local = ReviewContext(prompt: "Make it a pie chart", provider: .tools, automaticActionsEnabled: false)
+        guard case .allow(let notice) = ReviewPolicy.evaluate(command: MacCommand(action: .pie), context: local) else {
+            return XCTFail("Expected local tools to draw a pie behind the safety shield")
+        }
+        XCTAssertEqual(notice?.isTransientBanner, true)
+    }
+
     // MARK: - SD-69: Task-history privacy and setting changes
 
     func testHistoryExposureWithholdsPrivateWorkAndOffersNarrowerOption() {

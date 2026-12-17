@@ -68,9 +68,14 @@ struct ModelProfile: Codable, Identifiable, Equatable {
             settings.screenContext = false
             settings.allowActions = false
         } else {
-            let vision = candidate.capabilities.vision.isSupported
-            settings.screenContext = vision
-            settings.allowActions = vision && candidate.capabilities.desktopActions.isSupported
+            let vision = candidate.capabilities.vision
+            settings.screenContext = vision.isSupported
+            // Actions run through Accessibility without sight. A model whose sight is unknown may act unless its
+            // test request found no action; screenshots stay off until it is known to read them.
+            let probe = catalog?.probe ?? discovery?.lastProbe
+            settings.allowActions = vision.supported == nil
+                ? probe?.verifiedStructuredAction ?? true
+                : vision.isSupported && candidate.capabilities.desktopActions.isSupported
         }
         discovery = ProfileDiscoverySnapshot(
             status: catalog?.status ?? .listed,
@@ -125,6 +130,8 @@ struct ModelLibrary: Codable {
     }
 
     func save(to defaults: UserDefaults = .standard) throws {
+        // Keys kept in memory belong to the models as they were, so the next request reads its key again.
+        defer { KeyMemory.shared.forgetAll() }
         defaults.set(try JSONEncoder().encode(self), forKey: "models")
         defaults.removeObject(forKey: "settings")
     }

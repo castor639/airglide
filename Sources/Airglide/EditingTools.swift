@@ -16,6 +16,8 @@ final class EditingTools {
     private(set) var lastShortcutOutcome: ShortcutRunOutcome?
     /// The file the latest request saved, if it saved one.
     private(set) var savedFile: URL?
+    /// The windows that show this assistant's live diagram and vector document as they change.
+    var drawings: DrawingDesk
 
     var outputDirectory: URL? {
         didSet { studio.outputDirectory = outputDirectory }
@@ -28,21 +30,32 @@ final class EditingTools {
         self.init(outputDirectory: nil, shortcutHost: MacShortcutsAdapter(), headlessMovie: false)
     }
 
+    /// Without a desk of drawings the editor keeps its drawings off screen, as tools made outside an assistant do.
     init(
         outputDirectory: URL? = nil,
         shortcutHost: any ShortcutHostAdapter = MacShortcutsAdapter(),
-        headlessMovie: Bool = false
+        headlessMovie: Bool = false,
+        drawings: DrawingDesk? = nil
     ) {
         self.studio = MovieStudio()
         self.studio.outputDirectory = outputDirectory
         self.outputDirectory = outputDirectory
         self.shortcutHost = shortcutHost
         self.headlessMovie = headlessMovie
+        self.drawings = drawings ?? DrawingDesk.offScreen()
     }
 
     func close() {
         studio.close()
+        drawings.close()
         activeDomain = nil
+    }
+
+    /// Shows the vector document in its window once something is drawn on it, or while the window is open.
+    /// A new blank document opens no window of its own.
+    private func showVector(on display: Desktop) {
+        guard !vector.state.objects.isEmpty || drawings.isShowing(.vector) else { return }
+        drawings.show(.vector(title: vector.displayTitle, state: vector.state), on: display)
     }
 
     static func accepts(_ input: String) -> Bool {
@@ -144,59 +157,61 @@ final class EditingTools {
             activeDomain = .vector
             vector.newDocument()
             try vector.makeSquare(side: side)
+            showVector(on: display)
             let info = vector.inspectClock()
-            return "Created square document \(Int(info.width))x\(Int(info.height)) pt at \(info.zoomPercent)% · \(info.displayTitle)"
+            return "Made a new square document, \(Int(info.width)) by \(Int(info.height)) points."
 
         case .vectorDrawClock:
             activeDomain = .vector
             try vector.drawAnalogClock()
-            let info = vector.inspectClock()
-            return "Drew editable clock (\(info.individualObjectCount) objects, \(info.numeralCount) numerals) · \(info.displayTitle)"
+            showVector(on: display)
+            return vector.state.clockTime().map { "Drew a clock showing \($0)." } ?? "Drew a clock."
 
         case .vectorSetTime(let hour, let minute, let second):
             activeDomain = .vector
+            let seconds: Int
             if let hour, let minute {
-                try vector.setClockTime(hour: hour, minute: minute, second: second ?? 0)
+                seconds = second ?? 0
+                try vector.setClockTime(hour: hour, minute: minute, second: seconds)
             } else {
                 let comps = Calendar.current.dateComponents([.hour, .minute, .second], from: Date())
+                seconds = 0
                 try vector.setClockTime(hour: comps.hour ?? 12, minute: comps.minute ?? 0, second: comps.second ?? 0)
             }
-            let info = vector.inspectClock()
-            return String(
-                format: "Set clock hands (hour %.1f°, minute %.1f°, second %.1f°) · %@",
-                info.hourAngleDegrees ?? 0, info.minuteAngleDegrees ?? 0, info.secondAngleDegrees ?? 0, info.displayTitle
-            )
+            showVector(on: display)
+            return vector.state.clockTime(withSeconds: seconds != 0).map { "Set the clock to \($0)." } ?? "Set the clock."
 
         case .vectorAddFineTicks:
             activeDomain = .vector
             try vector.addFineTicks()
+            showVector(on: display)
             let info = vector.inspectClock()
-            return "Added \(info.fineTickCount) fine ticks (\(info.individualObjectCount) objects) · \(info.displayTitle)"
+            return "Added \(CountPhrase.of(info.fineTickCount, "fine tick")) around the clock."
 
         case .vectorMoveSecondsHand(let steps):
             activeDomain = .vector
-            let records = try await vector.moveSecondsHand(steps: steps, interval: secondsHandStepInterval)
-            let info = vector.inspectClock()
-            let finalAngle = records.last?.angleDegrees ?? info.secondAngleDegrees ?? 0
-            return String(format: "Moved seconds hand %d steps to %.1f° · %@ (unsaved)", records.count, finalAngle, info.displayTitle)
+            let records = try await vector.moveSecondsHand(steps: steps, interval: secondsHandStepInterval,
+                                                           onStep: { [weak self] in self?.showVector(on: display) })
+            return "Moved the seconds hand \(CountPhrase.of(records.count, "step"))."
 
         case .vectorSave(let name):
             activeDomain = .vector
             let dir = try resolveOutputDirectory()
             let url = try vector.save(to: dir, name: name)
             savedFile = url
-            let reopened = try VectorDocument.reopenAndVerify(from: url)
-            return "Saved \(url.lastPathComponent) (\(Int(reopened.width))x\(Int(reopened.height)) pt, \(reopened.objectIDs.count) objects, \(reopened.numeralCount) numerals)"
+            showVector(on: display)
+            _ = try VectorDocument.reopenAndVerify(from: url)
+            return "Saved \(url.lastPathComponent)."
 
         case .vectorVerify:
             activeDomain = .vector
             guard let url = vector.savedURL else {
-                let info = vector.inspectClock()
-                return "Document \(info.displayTitle) has unsaved changes (\(info.individualObjectCount) objects)"
+                return "\(vector.state.title) is not saved yet."
             }
-            let reopened = try VectorDocument.reopenAndVerify(from: url)
-            let dirtyNote = vector.isModified ? "local document has newer unsaved edits" : "matches saved file"
-            return "Reopened \(url.lastPathComponent) (\(reopened.objectIDs.count) objects, \(reopened.numeralCount) numerals) · \(dirtyNote)"
+            _ = try VectorDocument.reopenAndVerify(from: url)
+            return vector.isModified
+                ? "\(url.lastPathComponent) is saved, but the newest changes are not."
+                : "\(url.lastPathComponent) matches the saved file."
 
         case .shortcutCreateRSS(let name, let url, let limit):
             activeDomain = .shortcut
@@ -207,7 +222,7 @@ final class EditingTools {
             let verified = try ShortcutWorkflow.verifyExportedPlist(at: saved)
             workflow.savedURL = saved
             shortcut = workflow
-            return "Created shortcut \"\(verified.name)\" (\(verified.actionIdentifiers.count) actions, feed \(verified.feedURL ?? url.absoluteString)) at \(saved.lastPathComponent)"
+            return "Created shortcut \"\(verified.name)\" (\(CountPhrase.of(verified.actionIdentifiers.count, "action")), feed \(verified.feedURL ?? url.absoluteString)) at \(saved.lastPathComponent)"
 
         case .shortcutRun(let name):
             activeDomain = .shortcut
@@ -225,7 +240,7 @@ final class EditingTools {
             case .unavailable(let reason):
                 throw UserIssue(reason)
             case .completed(let items, _):
-                return "Shortcut \"\(targetName)\" returned \(items.count) items"
+                return "Shortcut \"\(targetName)\" returned \(CountPhrase.of(items.count, "item"))"
             }
 
         case .shortcutList:
@@ -295,7 +310,8 @@ final class EditingTools {
                 return "Undid shader edit · \(try shader.verify().summary)"
             case .vector:
                 try vector.undo()
-                return "Undid vector edit · \(vector.displayTitle)"
+                showVector(on: display)
+                return "Undid the last drawing change."
             case .photo:
                 guard let doc = photo else { throw UserIssue("Nothing to undo.") }
                 try doc.undo()
@@ -467,7 +483,9 @@ final class EditingTools {
                spaced.range(of: #"\bdraw (?:an? |the )?(?:analog(?:ue)? )?clock[\s.,!?;:]*$"#, options: .regularExpression) != nil {
                 return .vectorDrawClock
             }
-            if lower.contains("fine ticks") || lower.contains("add ticks") {
+            // Speech writes "fine ticks" as "fine takes"; with the clock named in the request it means the ticks.
+            if lower.contains("fine ticks") || lower.contains("add ticks")
+                || (lower.contains("clock") && (lower.contains("fine takes") || lower.contains("add takes"))) {
                 return .vectorAddFineTicks
             }
             if lower.contains("move the seconds hand") || lower.contains("move seconds hand") {
@@ -667,5 +685,24 @@ struct SpokenTime: Equatable {
             return SpokenTime(hour: hour, minute: minute, second: nil)
         }
         return nil
+    }
+}
+
+extension VectorDocumentState {
+    /// The time the clock hands show, such as "10:10", or nil when the document has no hour and minute hands.
+    /// The hour hand also moves with the minutes and the minute hand with the seconds, so each hand is read
+    /// down to its own whole unit.
+    func clockTime(withSeconds: Bool = false) -> String? {
+        func angle(_ id: String) -> Double? {
+            objects.first { $0.id == id }.map { ($0.rotationDegrees.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360) }
+        }
+        guard let hourAngle = angle("hour-hand"), let minuteAngle = angle("minute-hand") else { return nil }
+        let hour = Int((hourAngle / 30 + 1e-6).rounded(.down)) % 12
+        let minute = Int((minuteAngle / 6 + 1e-6).rounded(.down)) % 60
+        var time = "\(hour == 0 ? 12 : hour):" + String(format: "%02d", minute)
+        if withSeconds, let secondAngle = angle("second-hand") {
+            time += ":" + String(format: "%02d", Int((secondAngle / 6).rounded()) % 60)
+        }
+        return time
     }
 }

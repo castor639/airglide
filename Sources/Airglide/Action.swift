@@ -32,6 +32,8 @@ struct UserIssue: LocalizedError {
 struct Action: Codable, Equatable {
     enum Kind: String, Codable {
         case point, highlight, click, scroll, type, key, done
+        /// Switches to an app, or opens it, by its name. Only an app: no file, link or command.
+        case open
     }
 
     let action: Kind
@@ -46,6 +48,8 @@ struct Action: Codable, Equatable {
     var restyle: Bool?
     var dismiss: Bool?
     var control: Int?
+    /// The model's mark that this one action completes the request. See LastStep for when it counts.
+    var last: LastMark?
 
     static let keys = ["return", "tab", "escape", "left", "right", "up", "down", "delete"]
     var needsInput: Bool { [.click, .scroll, .type, .key].contains(action) }
@@ -55,8 +59,9 @@ struct Action: Codable, Equatable {
         case .click: return "Click at the pointer"
         case .scroll: return "Scroll \(pixels ?? 0) px"
         case .type: return "Type “\(text ?? "")”"
-        case .key: return "Press \(text ?? "")"
+        case .key: return text.flatMap(KeyShortcut.named)?.label ?? "Press \(text ?? "")"
         case .done: return message ?? "Done"
+        case .open: return "Open \(text ?? "")"
         default: return message ?? "Here"
         }
     }
@@ -79,11 +84,19 @@ struct Action: Codable, Equatable {
                 guard let pixels, pixels != 0, (-1200...1200).contains(pixels) else { throw malformed }
             }
         case .key:
-            guard let text, Self.keys.contains(text) else { throw malformed }
+            // A key or shortcut from the fixed list, written the one way the rest of the app reads it.
+            guard let text, let shortcut = KeyShortcut.named(text) else { throw malformed }
+            var listed = self
+            listed.text = shortcut.text
+            return listed
         case .type:
             guard let text, !text.isEmpty, text.utf16.count <= 240,
                   text.rangeOfCharacter(from: .controlCharacters) == nil else { throw malformed }
         case .done: break
+        case .open:
+            guard let text, (1...60).contains(text.count),
+                  text.range(of: #"[/\\:;&~$`|<>]|\.\.|https?|www\."#, options: [.regularExpression, .caseInsensitive]) == nil,
+                  text.rangeOfCharacter(from: .controlCharacters) == nil else { throw malformed }
         }
         return self
     }
@@ -91,5 +104,24 @@ struct Action: Codable, Equatable {
     func position(in size: CGSize) -> CGPoint {
         CGPoint(x: min(size.width - 1, (x ?? 0) * size.width),
                 y: min(size.height - 1, (y ?? 0) * size.height))
+    }
+}
+
+/// A model's mark that an action completes its request. Only a JSON true sets it: any other value reads as unset,
+/// so a mark written some other way never costs the action it is on.
+struct LastMark: Codable, Equatable {
+    let isSet: Bool
+
+    init(_ isSet: Bool) {
+        self.isSet = isSet
+    }
+
+    init(from decoder: Decoder) throws {
+        isSet = (try? decoder.singleValueContainer().decode(Bool.self)) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(isSet)
     }
 }

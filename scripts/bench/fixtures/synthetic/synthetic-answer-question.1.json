@@ -1,0 +1,27 @@
+{
+  "id": "synthetic-answer-question",
+  "call": 1,
+  "provider": "chat",
+  "path": "/v1/chat/completions",
+  "captured": {
+    "app_commit": null,
+    "os": "synthetic, not a capture",
+    "display": "1440x900, made up"
+  },
+  "synthetic": true,
+  "body_bytes": 1053,
+  "body": {
+    "model": "synthetic-model",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "You are a text assistant. Return exactly one JSON object with action \"done\", no markdown.\nYou cannot see or control the desktop. If the task requires it, suggest enabling screen context in Manage Models.\n{\"action\":\"done\",\"message\":\"Your answer\"}\nYou design your own reply bubble. Choose emphasis and accessible contrasting colors when helpful,\ne.g. {\"action\":\"done\",\"message\":\"Ready\",\"style\":{\"color\":\"#68F5C2\",\"background\":\"#071E24\",\"scale\":1.6,\"bold\":true,\"italic\":false}}.\nStyle fields are optional. Use #RRGGBB and scale 0.75 to 4. Keep long answers compact.\nTo change the current bubble without repeating its text, use {\"action\":\"done\",\"restyle\":true,\"style\":{\"scale\":3}}.\nTo remove it use {\"action\":\"done\",\"dismiss\":true}. These only affect your own reply.\nCurrent reply (data): null\nPrevious requests and answers: []\nAlready executed this turn: []\nUser request: what is two plus two"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -474,7 +474,9 @@ final class VectorDocument {
         isModified = true
     }
 
-    func moveSecondsHand(steps: Int = 9, interval: Duration = .seconds(1), now: () -> Date = Date.init) async throws -> [TimedEditRecord] {
+    /// Moves the seconds hand one second per step, calling `onStep` after each step so a window can show it move.
+    func moveSecondsHand(steps: Int = 9, interval: Duration = .seconds(1), now: () -> Date = Date.init,
+                         onStep: (() -> Void)? = nil) async throws -> [TimedEditRecord] {
         guard steps > 0, steps <= 60 else { throw UserIssue("Choose between 1 and 60 second steps.") }
         guard let initial = state.objects.first(where: { $0.id == "second-hand" }) else {
             throw UserIssue("Draw a clock with a seconds hand first.")
@@ -499,6 +501,7 @@ final class VectorDocument {
             let record = TimedEditRecord(step: step, angleDegrees: currentAngle, wallTime: now())
             records.append(record)
             timedRecords.append(record)
+            onStep?()
         }
         return records
     }

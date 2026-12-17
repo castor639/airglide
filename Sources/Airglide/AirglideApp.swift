@@ -145,17 +145,29 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowD
     private var panels: [UUID: CommandPanel] = [:]
     private var hiddenForInput = false
     private var canvas: NSPanel!
-    private var preferences: NSWindow?
-    private var rulesWindow: NSWindow?
+    private var preferences: TitledWindow?
+    private var rulesWindow: TitledWindow?
     private var hotKey: EventHotKeyRef?
     private var sideDeskPreview: SideDesk?
+    /// `--window-report`: writes the setup, settings and rules windows' key state, level and frame to standard error
+    /// when they open, change key state or size, and each mouse down the app receives, so the pointer sweep records them.
+    private let windowReport = CommandLine.arguments.contains("--window-report")
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if CommandLine.arguments.contains("--check-setup") {
+            let chosen = ModelLibrary.load().active?.settings ?? Settings()
+            SetupCheck.printReportAndExit(settings: CommandLine.arguments.contains("--local") ? Settings.localLaunch : chosen,
+                                          testConnection: CommandLine.arguments.contains("--test-connection"))
+            return
+        }
         NSApp.setActivationPolicy(.accessory)
         guard let screen = NSScreen.main else { return }
         session = Session(desktop: Desktop(screen: screen))
+        SetupCheck.launch = { [weak self] in self?.session?.launchModel }
+        Timings.announce()
         if CommandLine.arguments.contains("--local") {
-            session.launchSettings = Settings(provider: .tools, endpoint: Provider.tools.endpoint, model: "local")
+            session.launchSettings = .localLaunch
         }
+        let launchIssue = session.applyLaunchOptions()
         canvas = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                          backing: .buffered, defer: false)
         canvas.isOpaque = false
@@ -204,8 +216,27 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowD
         canvas.contentView = container
         menu()
         shortcuts()
+        if windowReport {
+            NotificationCenter.default.addObserver(self, selector: #selector(anyWindowBecameKey(_:)),
+                                                   name: NSWindow.didBecomeKeyNotification, object: nil)
+            NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+                let point = event.window.map { $0.convertPoint(toScreen: event.locationInWindow) } ?? NSEvent.mouseLocation
+                var target = "no view"
+                // The view AppKit gives the click to: the window's frame view hit-tests in window coordinates.
+                if let frameView = event.window?.contentView?.superview, let hit = frameView.hitTest(event.locationInWindow) {
+                    let box = hit.convert(hit.bounds, to: nil)
+                    let name = String(String(describing: type(of: hit)).prefix(60))
+                    target = "view \(name) at \(Int(box.minX)),\(Int(box.minY)) \(Int(box.width))x\(Int(box.height)) in the window, "
+                        + "accepts first mouse \(hit.acceptsFirstMouse(for: event))"
+                }
+                let kind = event.type == .leftMouseDown ? "mouse down" : "mouse up"
+                self?.report(event.window, "\(kind) at \(Int(point.x)),\(Int(point.y)) on \(target)")
+                return event
+            }
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(updateScreen),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(checkSetup), name: .openSetupCheck, object: nil)
         if CommandLine.arguments.contains("--side-desk-preview") {
             // Puts a side desk panel on the main screen so the pointer sweep can reach it.
             let desk = SideDesk(session.desktop)
@@ -220,6 +251,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowD
             show()
             if preview { session.demo() }
         }
+        if let launchIssue { session.status = launchIssue }
     }
 
     private func layoutPanels() {
@@ -260,13 +292,30 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowD
         }
         guard canvas.isVisible else { return }
         // Launching an app can resize the Dock without changing the captured display.
-        let current = session.desktop
-        guard let screen = NSScreen.screens.first(where: { Desktop(screen: $0).id == current.id }),
-              CGDisplayBounds(current.id) == current.bounds, screen.frame == current.frame else {
-            hide()
+        guard screenIsUnchanged() else {
+            // A screen can briefly lack its number or its frame while displays are being reconfigured, as when an app
+            // launches. Hiding stops the task in hand and drops what waits behind it, so look once more first.
+            RequestReport.line("screen change: the display did not match; looking again in half a second")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, canvas.isVisible else { return }
+                if screenIsUnchanged() {
+                    RequestReport.line("screen change: the display matches again; nothing stopped")
+                    layoutPanels()
+                } else {
+                    RequestReport.line("screen change: the display is gone or changed; hiding")
+                    hide()
+                }
+            }
             return
         }
         layoutPanels()
+    }
+
+    /// True while the display the bar is on is still there with the same bounds and frame.
+    private func screenIsUnchanged() -> Bool {
+        let current = session.desktop
+        guard let screen = NSScreen.screens.first(where: { Desktop(screen: $0).id == current.id }) else { return false }
+        return CGDisplayBounds(current.id) == current.bounds && screen.frame == current.frame
     }
 
     @objc private func show() {
@@ -317,62 +366,85 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowD
     }
 
     @objc private func showRules() {
-        if rulesWindow == nil {
-            let view = RulesView(session: session, memory: session.ruleStore.memory, markers: session.ruleStore.markers)
-            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
-            window.title = "Airglide Rules"
-            window.styleMask = [.titled, .closable]
-            window.isReleasedWhenClosed = false
-            window.delegate = self
-            window.center()
-            rulesWindow = window
+        if let rulesWindow {
+            rulesWindow.bringForward()
+            return
         }
-        NSApp.activate(ignoringOtherApps: true)
-        rulesWindow?.makeKeyAndOrderFront(nil)
+        let view = RulesView(session: session, memory: session.ruleStore.memory, markers: session.ruleStore.markers)
+        let window = TitledWindow.make(title: "Airglide Rules", on: airglideScreen) { _ in view }
+        window.delegate = self
+        if windowReport {
+            window.clickReport = { [weak self, weak window] text in self?.report(window, text) }
+        }
+        rulesWindow = window
+        window.present()
+    }
+
+    /// The display Airglide's bar is on, where its windows open.
+    private var airglideScreen: NSScreen? {
+        NSScreen.screens.first { Desktop(screen: $0).id == session.desktop.id } ?? NSScreen.main
     }
 
     @objc private func permissions() {
         openPreferences(voice: false, setup: true)
     }
 
-    private func openPreferences(voice: Bool, setup: Bool = false) {
+    @objc private func checkSetup() {
+        openPreferences(voice: false, setup: true, check: true)
+    }
+
+    private func openPreferences(voice: Bool, setup: Bool = false, check: Bool = false) {
         let draft = session.draft
-        session.stop()
+        // The setup check leaves the session running, so the reply that answered it is read to the end
+        // and is back on screen when the setup view closes.
+        if !check { session.stop() }
         canvas.orderOut(nil)
         for panel in panels.values { panel.orderOut(nil) }
         session.draft = draft
         if let preferences, preferences.isVisible {
-            preferences.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            preferences.bringForward()
             return
         }
-        let controller: NSViewController
+        let title = setup ? (check ? "Airglide Setup" : "Airglide Permissions") : "Airglide Settings"
+        let window: TitledWindow
         if setup {
             let connect = !UserDefaults.standard.bool(forKey: AccessSetup.completedKey)
                 && session.models.profiles.isEmpty && session.launchSettings == nil
-            controller = NSHostingController(rootView: AccessSetup { [weak self] in
+            let manageModels: () -> Void = { [weak self] in
                 self?.preferences?.close()
-                if connect {
-                    DispatchQueue.main.async { self?.configure() }
+                DispatchQueue.main.async { self?.configure() }
+            }
+            // Setup's first click acts, so its Enable buttons answer the click that brings it back from System Settings.
+            window = TitledWindow.make(title: title, on: airglideScreen, firstClick: true) { room in
+                AccessSetup(room: room, settings: { [weak self] in
+                    self?.session?.settings ?? Settings()
+                }, manageModels: manageModels) { [weak self] in
+                    self?.preferences?.close()
+                    if connect {
+                        DispatchQueue.main.async { self?.configure() }
+                    }
                 }
-            })
+            }
         } else {
             let view = Preferences(session: session, voice: voice) { [weak self] updated in
                 guard let self else { return }
                 if let updated { self.session.applyModels(updated) }
                 self.preferences?.close()
             }
-            controller = NSHostingController(rootView: view)
+            window = TitledWindow.make(title: title, on: airglideScreen) { _ in view }
         }
-        let window = NSWindow(contentViewController: controller)
-        window.styleMask = [.titled, .closable]
-        window.isReleasedWhenClosed = false
-        window.title = setup ? "Airglide Permissions" : "Airglide Settings"
         window.delegate = self
-        window.center()
+        if windowReport {
+            window.clickReport = { [weak self, weak window] text in self?.report(window, text) }
+        }
         preferences = window
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        window.present()
+        report(window, "opened")
+        if windowReport {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self, weak window] in
+                self?.report(window, "a second after opening")
+            }
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -387,6 +459,71 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowD
             guard let self, !canvas.isVisible, preferences == nil else { return }
             show()
         }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        report(notification.object as? NSWindow, "became key")
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        let window = notification.object as? NSWindow
+        report(window, "resigned key")
+        guard windowReport else { return }
+        // Once AppKit has given the keyboard to its next owner.
+        DispatchQueue.main.async { [weak self, weak window] in
+            self?.report(window, "the keyboard went to " + Self.keyboardOwner())
+        }
+    }
+
+    /// The window or app that has the keyboard now, for `--window-report`.
+    private static func keyboardOwner() -> String {
+        if let key = NSApp.keyWindow { return "Airglide's \(type(of: key)) \"\(key.title)\"" }
+        if NSApp.isActive { return "no window: Airglide is in front without a key window" }
+        return "another app: " + (NSWorkspace.shared.frontmostApplication?.localizedName ?? "unknown")
+    }
+
+    /// Any of Airglide's windows taking the keyboard, panels included, for `--window-report`.
+    @objc private func anyWindowBecameKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window !== preferences, window !== rulesWindow else { return }
+        report(window, "Airglide's \(type(of: window)) became key")
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        report(notification.object as? NSWindow, "resized")
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        report(preferences, "app became active")
+        // An accessory app that becomes active, as when it is opened again, gives none of its windows the keyboard.
+        if NSApp.keyWindow == nil, let window = [preferences, rulesWindow].compactMap({ $0 }).first(where: \.isVisible) {
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        report(preferences, "app resigned active")
+        guard windowReport else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.report(self?.preferences, "the front app is now " + Self.keyboardOwner())
+        }
+    }
+
+    /// One line for `--window-report`. Without the option it does nothing.
+    private func report(_ window: NSWindow?, _ event: String) {
+        guard windowReport else { return }
+        func text(_ rect: CGRect) -> String {
+            "\(Int(rect.minX)),\(Int(rect.minY)) \(Int(rect.width))x\(Int(rect.height))"
+        }
+        var parts = ["window report: \(event)", "app active \(NSApp.isActive)",
+                     "app key window \"\(NSApp.keyWindow?.title ?? "none")\""]
+        if let window {
+            parts.append("window \"\(window.title)\" key \(window.isKeyWindow)")
+            parts.append("is the app's key window \(NSApp.keyWindow === window)")
+            parts.append("can become key \(window.canBecomeKey), main \(window.isMainWindow), visible \(window.isVisible)")
+            parts.append("level \(window.level.rawValue), style \(window.styleMask.rawValue)")
+            parts.append("frame \(text(window.frame)), visible area \(window.screen.map { text($0.visibleFrame) } ?? "none")")
+        }
+        FileHandle.standardError.write(Data(("Airglide: " + parts.joined(separator: ", ") + "\n").utf8))
     }
 
     private func menu() {
@@ -410,6 +547,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowD
         menu.addItem(.separator())
         menu.addItem(withTitle: "Speak Replies", action: #selector(toggleOutput), keyEquivalent: "")
         menu.addItem(withTitle: "Rules…", action: #selector(showRules), keyEquivalent: "")
+        menu.addItem(withTitle: "Check Setup…", action: #selector(checkSetup), keyEquivalent: "")
         menu.addItem(withTitle: "Permissions…", action: #selector(permissions), keyEquivalent: "")
         menu.addItem(withTitle: "Settings…", action: #selector(configure), keyEquivalent: ",")
         menu.addItem(.separator())
