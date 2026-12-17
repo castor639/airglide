@@ -99,8 +99,9 @@ sealed partial class LocalSpeech
     public LocalSpeech() : this(null, true, CommandLine.Value("--whisper-lang") is { } language ? new Locale(language) : null,
         microphone: new LinuxMicrophone()) { }
 
-    /// Where setup-voice.sh puts the decoder and its model.
-    public static string Folder => Path.Combine(AppPaths.Data, "voice");
+    /// Where setup-voice.sh puts the decoder and its model. That is beside the installed app, in a lowercase
+    /// airglide folder, and not in AppPaths.Data, whose Airglide is another folder on Linux.
+    public static string Folder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "airglide", "voice");
 
     /// The Whisper model to listen with: the one named by --whisper, or the installed one once its decoder is there too.
     public static string? Model()

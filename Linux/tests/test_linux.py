@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -248,6 +249,23 @@ class LinuxTests(unittest.TestCase):
         p = harness.submit_and_wait("Why is the sky blue?")
         self.assertEqual(p["reply"]["text"], "Sky is blue.")
         self.assertTrue(any(item[2] == "Bearer test-loopback-key" for item in seen))
+
+    def test_finds_voice_files_where_setup_puts_them(self):
+        script = (shell.BASE / "setup-voice.sh").read_text(encoding="utf-8")
+        line = next(line for line in script.splitlines() if line.startswith("dest="))
+        folder = Path(subprocess.check_output(["sh", "-c", line + '; printf %s "$dest"'], text=True))
+        folder.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, folder)
+        (folder / "ggml-tiny-q5_1.bin").write_bytes(b"model")
+        (folder / "whisper-cli").write_text("#!/bin/sh\n", encoding="utf-8")
+        (folder / "whisper-cli").chmod(0o700)
+
+        harness = SessionHarness()
+        self.addCleanup(harness.stop)
+        harness.bridge.send("open-permissions")
+        self.assertTrue(pump_until(lambda: harness.permissions is not None, 10.0))
+        row = next(r for r in harness.permissions["rows"] if r["label"] == "Speech files")
+        self.assertTrue(row["granted"], row)
 
     def test_agent_helper_capture_and_reach(self):
         if os.environ.get("XDG_SESSION_TYPE") == "wayland":
