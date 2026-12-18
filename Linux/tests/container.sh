@@ -6,7 +6,7 @@ case "$ID" in
     ubuntu|debian)
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
-        apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 \
+        apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-3.0 gir1.2-gtk-4.0 gir1.2-atspi-2.0 \
             at-spi2-core gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             librsvg2-common xdotool xvfb xauth dbus-x11 fonts-dejavu-core openbox weston \
             espeak-ng pulseaudio-utils libsecret-tools ca-certificates 'libicu[0-9]+' ;;

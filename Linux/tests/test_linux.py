@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
 
@@ -394,6 +395,46 @@ class LinuxTests(unittest.TestCase):
         mark = bar.mark.get_allocation()
         self.assertTrue(shapes[-1].contains_point(mark.x + mark.width // 2, mark.y + mark.height // 2))
         self.assertFalse(shapes[-1].contains_point(1, 1))
+
+    def test_gtk4_controls_are_placed_inside_their_window(self):
+        import agent
+        ns = types.SimpleNamespace
+        atspi = ns(CoordType=ns(SCREEN="screen", WINDOW="window"),
+                   StateType=ns(ENABLED="enabled", SENSITIVE="sensitive", SHOWING="showing"),
+                   Action=ns(get_n_actions=lambda node: 1, get_action_name=lambda node, i: "click"))
+        app = ns(get_toolkit_name=lambda: "GTK", get_toolkit_version=lambda: "4.14.5")
+
+        class Node:
+            # GTK 4 reports places inside the window only, says controls are sensitive but never enabled,
+            # and lists a button's label as a second control with the same name.
+            def __init__(self, role, name="", at=(0, 0, 0, 0), children=(), action=False):
+                self.role, self.name, self.at, self.children, self.action = role, name, at, list(children), action
+
+            def get_state_set(self): return ns(contains=lambda state: state in ("showing", "sensitive"))
+            def get_role_name(self): return self.role
+            def get_name(self): return self.name
+            def get_action_iface(self): return self if self.action else None
+            def get_component_iface(self): return self
+            def get_child_count(self): return len(self.children)
+            def get_child_at_index(self, i): return self.children[i]
+            def get_application(self): return app
+
+            def get_extents(self, kind):
+                x, y, w, h = self.at
+                return ns(x=0, y=0, width=w, height=h) if kind == "screen" else ns(x=x, y=y, width=w, height=h)
+
+        def key(name, x, y):
+            return Node("push button", name, (x, y, 64, 44), [Node("label", name, (x + 4, y + 2, 56, 40), action=True)], action=True)
+
+        window = Node("frame", "Calculator", (0, 0, 360, 499), [Node("panel", children=[key("7", 16, 301), key("8", 84, 301)])])
+        helper = agent.Helper()
+        helper.atspi = atspi
+        helper.pick_window = lambda pid, title: window
+        found = helper.op_controls({"pid": 1, "title": "Calculator", "x": 460, "y": 182, "placed": True})["controls"]
+        self.assertEqual([(c["role"], c["name"], c["frame"]) for c in found],
+                         [("Button", "7", [476, 483, 64.0, 44.0]), ("Button", "8", [544, 483, 64.0, 44.0])])
+        app.get_toolkit_version = lambda: "3.24.41"
+        self.assertIsNone(agent.window_origin(window, {"x": 460, "y": 182}))
 
     def test_gtk_floating_bar(self):
         desktop_app = ui.DesktopApp(gtk_app(), skip_welcome=True)

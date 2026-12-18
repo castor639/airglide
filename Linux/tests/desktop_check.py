@@ -43,8 +43,25 @@ def target(folder):
     Gtk.main()
 
 
-def check(folder):
-    # 1. Verify agent.py AT-SPI discovery directly against the live GTK receiver
+# GTK 4 can't share a process with GTK 3, so its receiver runs on its own.
+GTK4_RECEIVER = """
+import sys
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, Gtk
+window = Gtk.Window(title=sys.argv[1])
+window.set_default_size(320, 200)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=40, margin_start=30)
+box.append(Gtk.Button(label="Seven"))
+window.set_child(box)
+window.present()
+loop = GLib.MainLoop()
+window.connect("close-request", lambda *_: loop.quit())
+loop.run()
+"""
+
+
+def start_agent():
     agent = subprocess.Popen(
         [sys.executable, "-I", str(shell.BASE / "agent.py")],
         stdin=subprocess.PIPE,
@@ -59,14 +76,52 @@ def check(folder):
         assert "error" not in packet, packet
         return packet["result"]
 
+    return agent, agent_call
+
+
+def wait_front(agent_call, title):
+    front = None
+    for _ in range(40):
+        front = agent_call("front")
+        if front and front.get("title") == title:
+            break
+        time.sleep(0.1)
+    assert front and front.get("title") == title, f"{title} not front: {front}"
+    return front
+
+
+def check_gtk4():
+    """A GTK 4 button is found once, placed from where the core says its window is."""
+    if subprocess.run([sys.executable, "-c", "import gi; gi.require_version('Gtk', '4.0')"]).returncode != 0:
+        print("Skipped the GTK 4 receiver: GTK 4 is not installed")
+        return
+    title = "Airglide GTK 4 receiver"
+    child = subprocess.Popen([sys.executable, "-c", GTK4_RECEIVER, title])
+    agent, agent_call = start_agent()
     try:
-        front = None
-        for _ in range(40):
-            front = agent_call("front")
-            if front and front.get("title") == "Airglide test receiver":
+        controls = {"controls": []}
+        for _ in range(50):
+            controls = agent_call("controls", {"pid": child.pid, "title": title, "x": 1000, "y": 2000, "placed": True})
+            if controls["controls"]:
                 break
             time.sleep(0.1)
-        assert front and front.get("title") == "Airglide test receiver", f"Receiver not front: {front}"
+        sevens = [c for c in controls["controls"] if c["name"] == "Seven"]
+        assert len(sevens) == 1 and sevens[0]["role"] == "Button" and sevens[0]["action"], controls
+        x, y, width, height = sevens[0]["frame"]
+        assert x >= 1030 and y >= 2040 and width > 0 and height > 0, sevens
+        print("Verified a GTK 4 button through AT-SPI")
+    finally:
+        agent.terminate()
+        agent.wait(timeout=3)
+        child.terminate()
+        child.wait()
+
+
+def check(folder):
+    # 1. Verify agent.py AT-SPI discovery directly against the live GTK receiver
+    agent, agent_call = start_agent()
+    try:
+        front = wait_front(agent_call, "Airglide test receiver")
         pid = front["pid"]
 
         controls = agent_call("controls", {"pid": pid, "title": front["title"], "x": 0, "y": 0, "placed": True})
@@ -140,3 +195,4 @@ if __name__ == "__main__":
             finally:
                 child.terminate()
                 child.wait()
+        check_gtk4()

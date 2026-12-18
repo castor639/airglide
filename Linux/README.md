@@ -121,4 +121,4 @@ docker run --rm --network=none -v "$PWD:/src:ro" airglide-test sh /src/Linux/tes
 sh Linux/tests/vm.sh airglide-test
 ```
 
-The last command requires Linux x86-64, Docker and KVM. It copies the chosen distribution's filesystem and the archive into a disposable ext4 disk. QEMU boots a common Debian cloud kernel, runs the tests as an unprivileged user and powers off. The guest has loopback only. These tests cover userspace compatibility, not every vendor kernel or physical desktop. Ubuntu and Debian tests also run a GTK receiver under Openbox and a native Wayland startup check under Weston.
+The last command requires Linux x86-64, Docker and KVM. It copies the chosen distribution's filesystem and the archive into a disposable ext4 disk. QEMU boots a common Debian cloud kernel, runs the tests as an unprivileged user and powers off. The guest has loopback only. These tests cover userspace compatibility, not every vendor kernel or physical desktop. Ubuntu and Debian tests also run GTK 3 and GTK 4 receivers under Openbox and a native Wayland startup check under Weston.

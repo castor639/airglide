@@ -120,15 +120,42 @@ def map_role(node):
     return ROLE_NAMES.get(raw, raw.title().replace(" ", "") or "Custom")
 
 
-def node_frame(Atspi, node):
+def node_frame(Atspi, node, origin=None):
+    """Where a node is on screen. With an origin, its place inside the window is added to where the window is."""
     try:
         comp = node.get_component_iface()
         if not comp:
             return [0.0, 0.0, 0.0, 0.0]
-        ext = comp.get_extents(Atspi.CoordType.SCREEN)
-        return [float(ext.x), float(ext.y), float(max(0, ext.width)), float(max(0, ext.height))]
+        if origin is None:
+            ext = comp.get_extents(Atspi.CoordType.SCREEN)
+            return [float(ext.x), float(ext.y), float(max(0, ext.width)), float(max(0, ext.height))]
+        ext = comp.get_extents(Atspi.CoordType.WINDOW)
+        return [origin[0] + ext.x, origin[1] + ext.y, float(max(0, ext.width)), float(max(0, ext.height))]
     except GLib.Error:
         return [0.0, 0.0, 0.0, 0.0]
+
+
+def window_origin(win, args):
+    """GTK 4 knows where its controls are only within their window, so it needs to be told where the window is.
+
+    The core passes the top left of the window's content, inside any shadow it draws.
+    """
+    if "x" not in args or "y" not in args:
+        return None
+    try:
+        app = win.get_application()
+        toolkit = (app.get_toolkit_name() or "") if app else ""
+        major = ((app.get_toolkit_version() or "") if app else "").split(".")[0]
+    except GLib.Error:
+        return None
+    if toolkit.upper() != "GTK" or not major.isdigit() or int(major) < 4:
+        return None
+    return (float(args["x"]), float(args["y"]))
+
+
+def usable(Atspi, state):
+    # GTK 4 reports only that a control is sensitive, never that it is enabled.
+    return state.contains(Atspi.StateType.ENABLED) or state.contains(Atspi.StateType.SENSITIVE)
 
 
 def find_action_index(Atspi, node):
@@ -174,6 +201,7 @@ class Helper:
         self.next_id = 1
         self.nodes = {}
         self.field_nodes = {}
+        self.origins = {}
 
     def remember(self, node, name="", role="", keep_field=False):
         handle = self.next_id
@@ -340,10 +368,13 @@ class Helper:
         win = self.pick_window(pid, title)
         if not win:
             return {"controls": [], "complete": True}
+        origin = window_origin(win, args) if placed else None
 
         self.nodes.clear()
+        self.origins.clear()
         controls = []
-        queue = deque([(win, [], None, None, None)])
+        # The last item is the name of the control a node is inside of.
+        queue = deque([(win, [], None, None, None, None)])
         visited = 0
         limit = 900
         complete = True
@@ -352,7 +383,7 @@ class Helper:
             if visited >= limit:
                 complete = False
                 break
-            node, ancestors, container_id, container_role, order = queue.popleft()
+            node, ancestors, container_id, container_role, order, owner = queue.popleft()
             visited += 1
             if not node:
                 continue
@@ -363,11 +394,14 @@ class Helper:
                 role = map_role(node)
                 name = (node.get_name() or "").strip()
                 action_idx = find_action_index(Atspi, node)
-                enabled = state.contains(Atspi.StateType.ENABLED)
-                if node is not win and name and enabled and (role in INTERACTIVE_ROLES or action_idx >= 0):
-                    frame = node_frame(Atspi, node) if placed else [0.0, 0.0, 0.0, 0.0]
+                enabled = usable(Atspi, state)
+                # GTK 4 also lists a button's own label, which is the same control to a person.
+                if node is not win and name and name != owner and enabled and (role in INTERACTIVE_ROLES or action_idx >= 0):
+                    frame = node_frame(Atspi, node, origin) if placed else [0.0, 0.0, 0.0, 0.0]
                     if not placed or (frame[2] > 0 and frame[3] > 0):
                         handle = self.remember(node, name=name, role=role)
+                        if origin is not None:
+                            self.origins[handle] = origin
                         controls.append({
                             "id": handle,
                             "name": name,
@@ -379,6 +413,7 @@ class Helper:
                             "order": order,
                             "action": action_idx >= 0,
                         })
+                        owner = name
                 next_ancestors = ancestors + ([role] if node is not win else [])
                 next_container_id = container_id
                 next_container_role = container_role
@@ -399,6 +434,7 @@ class Helper:
                             next_container_id,
                             next_container_role,
                             idx if ordered else None,
+                            owner,
                         ))
             except GLib.Error:
                 continue
@@ -414,7 +450,7 @@ class Helper:
         Atspi = self.atspi
         try:
             state = node.get_state_set()
-            if not state.contains(Atspi.StateType.SHOWING) or not state.contains(Atspi.StateType.ENABLED):
+            if not state.contains(Atspi.StateType.SHOWING) or not usable(Atspi, state):
                 return False
             if saved_name and (node.get_name() or "").strip() != saved_name:
                 return False
@@ -443,7 +479,7 @@ class Helper:
                 "pressed": state.contains(Atspi.StateType.PRESSED),
                 "selected": state.contains(Atspi.StateType.SELECTED),
                 "expanded": state.contains(Atspi.StateType.EXPANDED),
-                "frame": node_frame(Atspi, node),
+                "frame": node_frame(Atspi, node, self.origins.get(handle)),
             }
         except GLib.Error:
             return {}

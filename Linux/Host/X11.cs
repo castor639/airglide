@@ -99,6 +99,17 @@ sealed class X11
         return new(x, y, width, height);
     }
 
+    // A GTK window that draws its own title bar also draws a shadow around it, and says how wide that is.
+    CGRect Visible(nint window)
+    {
+        var place = Place(window);
+        if (place.IsNull || Words(window, "_GTK_FRAME_EXTENTS") is not { Length: 4 } shadow) return place;
+        long left = shadow[0], right = shadow[1], top = shadow[2], bottom = shadow[3];
+        double width = place.Width - left - right, height = place.Height - top - bottom;
+        return left < 0 || right < 0 || top < 0 || bottom < 0 || width < 1 || height < 1
+            ? place : new(place.X + left, place.Y + top, width, height);
+    }
+
     XWindow Read(nint id)
     {
         var state = Words(id, "_NET_WM_STATE");
@@ -109,7 +120,7 @@ sealed class X11
         bool furniture = type.Contains(Atom("_NET_WM_WINDOW_TYPE_DOCK")) || type.Contains(Atom("_NET_WM_WINDOW_TYPE_DESKTOP")) ||
             type.Contains(Atom("_NET_WM_WINDOW_TYPE_NOTIFICATION")) || type.Contains(Atom("_NET_WM_WINDOW_TYPE_SPLASH"));
         int pid = (int)Words(id, "_NET_WM_PID").FirstOrDefault();
-        return new(id, Own.Fold(pid), title.TrimEnd('\0'), cls, Place(id), !furniture && pid != 0,
+        return new(id, Own.Fold(pid), title.TrimEnd('\0'), cls, Visible(id), !furniture && pid != 0,
             state.Contains(Atom("_NET_WM_STATE_ABOVE")), state.Contains(Atom("_NET_WM_STATE_HIDDEN")));
     }
 
