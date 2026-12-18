@@ -24,6 +24,18 @@ import shell
 import ui
 
 
+GTK_APP = []
+
+
+def gtk_app():
+    """The one Gtk.Application a process can register without an ID, shared by every bar test."""
+    if not GTK_APP:
+        app = Gtk.Application()
+        app.register(None)
+        GTK_APP.append(app)
+    return GTK_APP[0]
+
+
 def pump_until(predicate, timeout=10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -331,10 +343,60 @@ class LinuxTests(unittest.TestCase):
         overlay.set_flights([{"x": 0.5, "y": 0.5, "callout": "Save"}])
         self.assertFalse(overlay.get_visible())
 
+    def test_start_in_the_welcome_window_opens_the_bar(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        with patch.dict(os.environ, {"AIRGLIDE_HOME": home.name}):
+            desktop_app = ui.DesktopApp(gtk_app())
+        self.addCleanup(desktop_app.quit)
+        self.assertTrue(pump_until(lambda: desktop_app.permissions_win is not None, 8.0))
+        start = next(b for b in desktop_app.permissions_win.footer.get_children()
+                     if isinstance(b, Gtk.Button) and b.get_label() == "Start")
+        start.clicked()
+        # The bar comes up ready to type in, not as an empty window.
+        self.assertTrue(pump_until(
+            lambda: any(b.get_mapped() and b.mark.get_mapped() and b.entry.get_mapped() for b in desktop_app.bars.values()),
+            8.0))
+
+    def _primary_bar(self):
+        desktop_app = ui.DesktopApp(gtk_app(), skip_welcome=True)
+        self.addCleanup(desktop_app.quit)
+        self.assertTrue(pump_until(lambda: any(b.mark.get_mapped() for b in desktop_app.bars.values()), 8.0))
+        pump_until(lambda: False, 0.5)
+        return next(iter(desktop_app.bars.values()))
+
+    def test_clicking_the_mark_opens_the_composer(self):
+        if not shutil.which("xdotool"):
+            self.skipTest("xdotool is not installed")
+        bar = self._primary_bar()
+        self.assertFalse(bar.expanded)
+        mark = bar.mark.get_allocation()
+        x, y = bar.mark.translate_coordinates(bar, mark.width // 2, mark.height // 2)
+        ox, oy = bar.get_window().get_origin()[-2:]
+        # A real pointer, as a person would use it: it rests on the mark, which shows its close button, then clicks.
+        subprocess.run(["xdotool", "mousemove", str(ox + x), str(oy + y)], check=True)
+        self.assertTrue(pump_until(lambda: bar.close_btn.get_visible(), 3.0))
+        # The close button must not push the mark out from under the pointer, or the two take turns forever.
+        width, flips = bar.get_allocated_width(), []
+        bar.close_btn.connect("notify::visible", lambda *_: flips.append(bar.close_btn.get_visible()))
+        pump_until(lambda: False, 1.0)
+        self.assertEqual((flips, bar.get_allocated_width()), ([], width))
+        subprocess.run(["xdotool", "click", "1"], check=True)
+        self.assertTrue(pump_until(lambda: bar.expanded and bar.entry.get_mapped(), 8.0))
+
+    def test_only_what_the_bar_draws_takes_clicks(self):
+        if not ui.HAS_CAIRO:
+            self.skipTest("pycairo is not installed")
+        bar = self._primary_bar()
+        shapes = []
+        bar.input_shape_combine_region = shapes.append
+        bar._shape_input()
+        mark = bar.mark.get_allocation()
+        self.assertTrue(shapes[-1].contains_point(mark.x + mark.width // 2, mark.y + mark.height // 2))
+        self.assertFalse(shapes[-1].contains_point(1, 1))
+
     def test_gtk_floating_bar(self):
-        app = Gtk.Application()
-        app.register(None)
-        desktop_app = ui.DesktopApp(app, skip_welcome=True)
+        desktop_app = ui.DesktopApp(gtk_app(), skip_welcome=True)
         self.addCleanup(desktop_app.quit)
         self.assertTrue(pump_until(lambda: bool(desktop_app.bars), 8.0))
         desktop_app.send("submit", {"text": "calculate 6*7", "spoken": False})

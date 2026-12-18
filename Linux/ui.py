@@ -65,6 +65,19 @@ BAR_CSS = b"""
     border-radius: 10px;
     padding: 6px 12px;
 }
+.airglide-close {
+    background-image: none;
+    background-color: #000000;
+    color: #FFFFFF;
+    border: 1px solid #FFFFFF;
+    border-radius: 9px;
+    box-shadow: none;
+    text-shadow: none;
+    min-width: 17px;
+    min-height: 17px;
+    padding: 0;
+    font-size: 11px;
+}
 """
 
 
@@ -179,8 +192,10 @@ class AssistantBar(Gtk.Window):
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
         self.set_resizable(False)
+        self.see_through = False
+        self.shape_pending = False
         if HAS_CAIRO:
-            overlays.setup_rgba(self)
+            self.see_through = overlays.setup_rgba(self)
             self.connect("draw", self._draw_transparent)
         self.connect("key-press-event", self._on_key)
         self.connect("enter-notify-event", self._on_enter)
@@ -194,18 +209,29 @@ class AssistantBar(Gtk.Window):
         root.set_margin_end(8)
         self.add(root)
 
-        # Header row: Airglide mark + close button
-        mark_row = Gtk.Box(spacing=4)
-        mark_row.set_halign(Gtk.Align.CENTER)
+        # Header: the mark, with its close button over the lower left as on Windows, so showing it moves nothing.
+        mark_layer = Gtk.Overlay()
+        mark_layer.set_halign(Gtk.Align.CENTER)
         self.close_btn = Gtk.Button(label="×")
         self.close_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.close_btn.get_style_context().add_class("airglide-close")
+        self.close_btn.set_halign(Gtk.Align.START)
+        self.close_btn.set_valign(Gtk.Align.END)
+        self.close_btn.set_margin_bottom(8)
         self.close_btn.set_tooltip_text("Minimize Airglide" if is_primary else "Close this Airglide")
         self.close_btn.connect("clicked", self._on_close_btn)
-        mark_row.pack_start(self.close_btn, False, False, 0)
+        self.close_btn.connect("enter-notify-event", self._on_close_hover, True)
+        self.close_btn.connect("leave-notify-event", self._on_close_hover, False)
+        self.close_hovered = False
+        self.hover_pending = False
 
         self.mark = MarkWidget(62)
         self.mark_box = Gtk.EventBox()
         self.mark_box.set_visible_window(False)
+        # The mark draws in a window of its own, which would otherwise take its clicks.
+        self.mark_box.set_above_child(True)
+        self.mark_box.set_margin_start(12)
+        self.mark_box.set_margin_end(12)
         self.mark_box.add(self.mark)
         self.mark_box.add_events(
             Gdk.EventMask.BUTTON_PRESS_MASK
@@ -219,8 +245,9 @@ class AssistantBar(Gtk.Window):
         self.mark_box.connect("button-release-event", self._on_mark_release)
         self.mark_box.connect("enter-notify-event", self._on_mark_hover, True)
         self.mark_box.connect("leave-notify-event", self._on_mark_hover, False)
-        mark_row.pack_start(self.mark_box, False, False, 0)
-        root.pack_start(mark_row, False, False, 0)
+        mark_layer.add(self.mark_box)
+        mark_layer.add_overlay(self.close_btn)
+        root.pack_start(mark_layer, False, False, 0)
 
         # Expandable composer pill
         self.composer = Gtk.Box(spacing=6)
@@ -314,6 +341,14 @@ class AssistantBar(Gtk.Window):
         self.usage_box.pack_start(cont, False, False, 0)
         self.usage_box.pack_start(cont_v, False, False, 0)
         root.pack_start(self.usage_box, False, False, 0)
+        # update() hides the parts a worker doesn't use. Showing the rest now keeps present() from mapping an empty window.
+        root.show_all()
+
+        # Only what the bar draws takes clicks. The clear space around it belongs to the windows below, as on Windows.
+        self.input_parts = (mark_layer, self.composer, self.status_box, self.heard_lbl, self.reply_box, self.review_box, self.usage_box)
+        if self.see_through:
+            for widget in (self, *self.input_parts):
+                widget.connect("size-allocate", lambda *_: self._queue_shape())
 
     def _icon_btn(self, glyph, tip, fn):
         btn = Gtk.Button(label=glyph)
@@ -322,6 +357,21 @@ class AssistantBar(Gtk.Window):
         btn.get_style_context().add_class("airglide-icon-btn")
         btn.connect("clicked", lambda _b: fn())
         return btn
+
+    def _queue_shape(self):
+        if not self.shape_pending:
+            self.shape_pending = True
+            GLib.idle_add(self._shape_input)
+
+    def _shape_input(self):
+        self.shape_pending = False
+        region = cairo.Region()
+        for part in self.input_parts:
+            if part.get_visible():
+                a = part.get_allocation()
+                region.union(cairo.RectangleInt(a.x, a.y, a.width, a.height))
+        self.input_shape_combine_region(region)
+        return False
 
     def _draw_transparent(self, _widget, cr):
         if not HAS_CAIRO:
@@ -358,6 +408,22 @@ class AssistantBar(Gtk.Window):
     def _on_mark_hover(self, _widget, _event, over):
         self.mark.hovered = over
         self.mark.queue_draw()
+        self._hover_changed()
+        return False
+
+    def _on_close_hover(self, _widget, _event, over):
+        self.close_hovered = over
+        self._hover_changed()
+        return False
+
+    def _hover_changed(self):
+        # The pointer reaches the close button by leaving the mark, so look again once both have heard of it.
+        if not self.hover_pending:
+            self.hover_pending = True
+            GLib.idle_add(self._settle_hover)
+
+    def _settle_hover(self):
+        self.hover_pending = False
         self._update_close_visibility()
         return False
 
@@ -464,7 +530,7 @@ class AssistantBar(Gtk.Window):
             if not self.is_primary:
                 show = not self.busy
             else:
-                show = self.mark.hovered
+                show = self.mark.hovered or self.close_hovered
         self.close_btn.set_visible(show)
 
     def _set_review(self, review):
@@ -513,6 +579,7 @@ class AssistantBar(Gtk.Window):
         return False
 
     def update(self, worker_state, global_state):
+        """Shows a worker's state. True when its composer just opened and should take the keyboard."""
         self.syncing = True
         try:
             self.last_state = worker_state
@@ -575,10 +642,7 @@ class AssistantBar(Gtk.Window):
             self._update_close_visibility()
         finally:
             self.syncing = False
-
-        if newly_expanded:
-            self.present()
-            self.entry.grab_focus()
+        return newly_expanded
 
 
 class DesktopApp:
@@ -821,6 +885,7 @@ class DesktopApp:
                 self.bars.pop(gone).destroy()
 
         flights = []
+        opened = None
         for idx, item in enumerate(assistants):
             wid = item["id"]
             bar = self.bars.get(wid)
@@ -828,12 +893,17 @@ class DesktopApp:
                 bar = AssistantBar(self, wid, is_primary=(idx == 0))
                 self.bars[wid] = bar
             bar.is_primary = (idx == 0)
-            bar.update(item, state)
+            if bar.update(item, state):
+                opened = bar
             if item.get("flight"):
                 flights.append(item["flight"])
 
         self._arrange_bars()
         self._sync_bar_visibility()
+        # Raised only after it is placed and shown, so it doesn't flash in a corner or appear during a capture.
+        if opened is not None and opened.get_visible():
+            opened.present()
+            opened.entry.grab_focus()
         if not self.concealed:
             self.guidance.set_flights(flights)
             self.coaching.avoid(self.guidance.label_rects())
