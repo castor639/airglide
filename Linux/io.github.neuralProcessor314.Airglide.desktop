@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Airglide
+Comment=Ask by voice or text and review desktop actions
+Exec=airglide
+Icon=io.github.neuralProcessor314.Airglide
+Terminal=false
+Categories=Utility;Accessibility;
+StartupWMClass=airglide

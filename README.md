@@ -2,7 +2,7 @@
 
 airglide is an open-source version of skydive, the desktop assistant chatgpt launched. you talk or type, and it answers on screen, or out loud if you turn on speak replies. it points at things on your screen and works in your apps. you pick the model: a cloud one, a local one or your own endpoint. many everyday requests need no model at all.
 
-it is a native mac app that lives in the menu bar, with a windows port.
+it is a native mac app that lives in the menu bar, with windows and linux ports.
 
 site: [getairglide.pages.dev](https://getairglide.pages.dev)
 
@@ -41,7 +41,7 @@ screenshots are from the test mac, one per request, taken when each request fini
 | **first run** | the build is ad hoc signed, so macos blocks it the first time. don't press return on that first dialog: its default button is move to trash. close it, then open system settings, privacy & security, scroll to the bottom and click open anyway. | unzip it and run `Airglide.exe`. the build is unsigned, so windows smartscreen warns you the first time: more info, run anyway. |
 | **more** | [all releases](https://github.com/castor639/airglide/releases) | setup and known limits are in the [release notes](https://github.com/castor639/airglide/releases/tag/windows-v0.1.1). the source is in [Windows](Windows). |
 
-there is no build for intel macs, linux, android or ios.
+on linux, [build it from source](#linux). there is no build for intel macs, android or ios.
 
 ## first steps
 
@@ -213,7 +213,7 @@ a model that takes images can use the screen. a text-only model can still act, f
 
 | question | answer |
 |---|---|
-| **which systems does it run on?** | macos 14 or later on apple silicon, and x64 windows 10 (2004 or later) or windows 11. there is no build for intel macs, linux, android or ios. |
+| **which systems does it run on?** | macos 14 or later on apple silicon, and x64 windows 10 (2004 or later) or windows 11. on linux, [build it from source](#linux). there is no build for intel macs, android or ios. |
 | **where are the known limits?** | for windows, in the [release notes](https://github.com/castor639/airglide/releases/tag/windows-v0.1.1). for the mac, in the notes of each [release](https://github.com/castor639/airglide/releases). |
 
 ## build
@@ -242,6 +242,17 @@ you need an x64 windows machine with the .net 8 sdk and powershell. from the [Wi
 ```
 
 `.\release.ps1` builds the exact zip of a release, byte for byte, so you can compare its sha-256 with the one in the release notes. more is in [Windows/README.md](Windows/README.md).
+
+### linux
+
+you need the .net 10 sdk and the desktop packages listed in [Linux/README.md](Linux/README.md#desktop-dependencies). from the repository root:
+
+```sh
+sh Linux/build.sh
+./dist/airglide-linux-x64/airglide
+```
+
+on arm64 the folder is `airglide-linux-arm64`, and on alpine `airglide-linux-musl-x64` or `airglide-linux-musl-arm64`.
 
 ## license
 

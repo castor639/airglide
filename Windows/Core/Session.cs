@@ -1009,10 +1009,13 @@ sealed class Session
         var origin = new StepOrigin(sourceRule != null ? Chooser.Rule : heardFix ? Chooser.PersonAfterFix : Chooser.Person);
         // An explicit app name is a local request. It needs neither a screenshot
         // nor a model's permission to synthesize keyboard input.
+        // "Open the editor" asks for the movie editor, not for an app with Editor in its name.
+        bool opensEditor = !secondary && !preview && Edit.Parse(prompt, null) == Edit.Open;
         AppTarget? target = null;
         try
         {
-            if (!secondary && !preview && tool == null && direct == null && click == null && literal == null && edit == null && press == null)
+            if (!secondary && !preview && tool == null && direct == null && click == null && literal == null && edit == null && press == null &&
+                !opensEditor)
             {
                 var resolution = AppTarget.ResolveResult(prompt, Apps?.Invoke());
                 target = resolution.Target;

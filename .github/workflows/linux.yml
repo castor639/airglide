@@ -1,0 +1,64 @@
+name: Linux
+
+on:
+  push:
+    paths: ['Linux/**', 'Windows/Core/**', '.github/workflows/linux.yml']
+  pull_request:
+    paths: ['Linux/**', 'Windows/Core/**', '.github/workflows/linux.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - run: dotnet test Windows/Tests --configuration Release
+      - name: Publish self-contained packages
+        run: |
+          for rid in linux-x64 linux-arm64 linux-musl-x64 linux-musl-arm64; do
+            sh Linux/build.sh "$rid"
+          done
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: airglide-linux
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+
+  desktops:
+    needs: packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        distribution: ['ubuntu:24.04', 'debian:stable-slim', 'fedora:latest', 'archlinux:latest', 'opensuse/tumbleweed:latest', 'rockylinux:9', 'alpine:latest']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: airglide-linux
+          path: dist
+      - name: Install dependencies in a disposable system
+        env:
+          BASE: ${{ matrix.distribution }}
+        run: |
+          printf 'FROM %s\nCOPY container.sh /tmp/\nRUN sh /tmp/container.sh\n' "$BASE" |
+            docker build -t airglide-test -f - Linux/tests
+      - name: Test the installed app on an isolated display
+        run: docker run --rm --network=none -v "$PWD:/src:ro" airglide-test sh /src/Linux/tests/run.sh

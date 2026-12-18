@@ -163,6 +163,44 @@ static class ReviewLine
         ["totalcmd64"] = AppKind.FileManager
     };
 
+    // The same kinds on Linux, by program name, window class or the last part of a desktop entry's identifier.
+    static readonly Dictionary<string, AppKind> linuxApps = new (AppKind Kind, string Names)[]
+    {
+        (AppKind.Terminal, "gnome-terminal gnome-terminal-server console kgx ptyxis konsole yakuake xterm uxterm rxvt urxvt " +
+            "foot footclient xfce4-terminal mate-terminal lxterminal qterminal terminator tilix guake tilda sakura st st-256color " +
+            "cool-retro-term deepin-terminal elementary-terminal pantheon-terminal terminology wezterm wezterm-gui ghostty rio warp " +
+            "blackbox contour hyper wave waveterm x-terminal-emulator zutty eterm aterm xterm-256color cosmic-term remmina"),
+        (AppKind.Credential, "seahorse gcr-prompter pinentry pinentry-gtk pinentry-gtk-2 pinentry-gnome3 pinentry-qt pinentry-qt5 " +
+            "polkit-gnome-authentication-agent-1 polkit-kde-authentication-agent-1 polkit-mate-authentication-agent-1 lxpolkit " +
+            "lxqt-policykit-agent gnome-keyring-prompt kwalletmanager kwalletmanager5 kwalletd5 kwalletd6 secrets gnome-keyring " +
+            "ksshaskpass ssh-askpass gksu gksudo kdesu kdesudo enpass proton-pass"),
+        (AppKind.SystemTool, "gnome-control-center systemsettings5 xfce4-settings-manager mate-control-center cinnamon-settings " +
+            "lxqt-config gnome-system-monitor systemmonitor plasma-systemmonitor ksysguard gnome-disks diskutility gnome-disk-utility " +
+            "gparted partitionmanager dconf-editor software gnome-software discover plasma-discover synaptic yast2 pamac-manager " +
+            "gnome-tweaks tweaks firewall-config virt-manager timeshift-gtk blivet-gui gnome-initial-setup"),
+        (AppKind.Browser, "firefox-esr librewolf chromium chromium-browser google-chrome google-chrome-stable brave-browser " +
+            "microsoft-edge epiphany web falkon konqueror vivaldi-stable zen qutebrowser midori waterfox"),
+        (AppKind.Messaging, "evolution geary kmail claws-mail telegram-desktop telegramdesktop signal-desktop fractal element " +
+            "element-desktop polari hexchat dino konversation betterbird"),
+        (AppKind.FileManager, "nautilus files dolphin thunar nemo caja pcmanfm pcmanfm-qt doublecmd krusader")
+    }.SelectMany(row => row.Names.Split(' ').Select(name => (name, row.Kind)))
+        .DistinctBy(row => row.name).ToDictionary(row => row.name, row => row.Kind, StringComparer.OrdinalIgnoreCase);
+
+    /// The kind of a Linux app, or nothing. A command line or a password prompt wins over any other match.
+    static AppKind? LinuxKind(params string?[] values)
+    {
+        var found = new List<AppKind>();
+        foreach (string? value in values)
+        {
+            string key = Regex.Replace((value ?? "").Trim(), @"(?i)\.desktop$", "", RegexOptions.CultureInvariant);
+            foreach (string part in new[] { key, key.Replace(" ", "-"), key.Split('.')[^1] })
+                if (part.Length > 0 && (linuxApps.TryGetValue(part, out var kind) || key.Contains('.') && apps.TryGetValue(part, out kind)))
+                    found.Add(kind);
+        }
+        return found.Count == 0 ? null : found.Contains(AppKind.Terminal) ? AppKind.Terminal :
+            found.Contains(AppKind.Credential) ? AppKind.Credential : found[0];
+    }
+
     // Parts of packaged app identities, which carry no executable name.
     static readonly (string Part, AppKind Kind)[] packages =
     {
@@ -189,6 +227,8 @@ static class ReviewLine
             if (key.Length > 0 && apps.TryGetValue(key, out var kind)) { found = kind; break; }
         found ??= packages.FirstOrDefault(package => identity?.Contains(package.Part, StringComparison.OrdinalIgnoreCase) == true) is
             { Part: not null } match ? match.Kind : null;
+        if (OperatingSystem.IsLinux() && LinuxKind(identity, name, windowClass) is { } linux &&
+            (found == null || linux is AppKind.Terminal or AppKind.Credential)) found = linux;
         if (found == AppKind.FileManager && windowTitle != null &&
             controlPanelTitles.Any(title => windowTitle.StartsWith(title, StringComparison.OrdinalIgnoreCase)))
             return AppKind.SystemTool;
