@@ -437,6 +437,7 @@ sealed class App : IDisposable
 
     void SendAnnotations()
     {
+        var screen = new CGSize(Math.Max(1, host.Screen.Bounds.Width), Math.Max(1, host.Screen.Bounds.Height));
         var items = session.Annotations.Annotations.Select(item => new
         {
             id = item.Id.ToString(),
@@ -463,6 +464,8 @@ sealed class App : IDisposable
                 stale = anchor.Status == AnchorStatus.Stale,
                 rect = anchor.TargetRect is { } r ? new { x = r.X, y = r.Y, width = r.Width, height = r.Height } : null
             } : null,
+            // Where the Windows app puts the card, in display pixels: beside its control, or where the person asked for it.
+            frame = item.Anchor == null && item.Style.Placement == null ? null : Box(AnnotationLayout.CalloutFrame(item, screen)),
             checklist = item.Checklist.Select(c => new
             {
                 id = c.Id.ToString(),
@@ -480,6 +483,8 @@ sealed class App : IDisposable
         }).ToArray();
         Shell.Send("annotations", items);
     }
+
+    static object Box(CGRect r) => new { x = r.X, y = r.Y, width = r.Width, height = r.Height };
 
     static object SerializeShape(AnnotationShape shape)
     {

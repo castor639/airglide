@@ -15,6 +15,14 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
+# As AnnotationLayout.Margin in the shared core: how close a card may come to the edge of the display.
+CARD_MARGIN = 20
+CARD_GAP = 10
+
+
+def overlaps(a, b):
+    return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
+
 
 def hex_rgba(value, alpha=1.0):
     text = (value or "#15171C").lstrip("#")
@@ -45,12 +53,13 @@ def pixbuf_from_b64(encoded, max_size=None):
     return img
 
 
-def setup_rgba(window):
+def setup_rgba(window, paintable=True):
+    """Lets a window be see-through where nothing is drawn. Without paintable, GTK still draws its CSS background."""
     screen = window.get_screen()
     visual = screen.get_rgba_visual() if screen else None
     if visual and screen.is_composited():
         window.set_visual(visual)
-        window.set_app_paintable(True)
+        window.set_app_paintable(paintable)
         return True
     return False
 
@@ -175,21 +184,37 @@ class GuidanceOverlay(Gtk.Window):
                 self._draw_badge(cr, x + 22, y + 18, callout, bw, bh)
         return False
 
-    def _draw_badge(self, cr, x, y, text, bw, bh):
+    @staticmethod
+    def _badge_box(cr, x, y, text, bw, bh):
         cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
         cr.set_font_size(13)
         ext = cr.text_extents(text)
-        pad_x, pad_y = 10, 6
-        w = ext.width + 2 * pad_x
-        h = ext.height + 2 * pad_y
-        x = max(8, min(bw - w - 8, x))
-        y = max(8, min(bh - h - 8, y))
+        w = ext.width + 20
+        h = ext.height + 12
+        return max(8, min(bw - w - 8, x)), max(8, min(bh - h - 8, y)), w, h, ext
+
+    def _draw_badge(self, cr, x, y, text, bw, bh):
+        x, y, w, h, ext = self._badge_box(cr, x, y, text, bw, bh)
         cr.set_source_rgba(0.08, 0.10, 0.14, 0.90)
         cr.rectangle(x, y, w, h)
         cr.fill()
         cr.set_source_rgba(1, 1, 1, 0.98)
-        cr.move_to(x + pad_x, y + pad_y + ext.height)
+        cr.move_to(x + 10, y + 6 + ext.height)
         cr.show_text(text)
+
+    def label_rects(self):
+        """The pointer's labels on screen, in pixels, so that a card can stay clear of them."""
+        if not HAS_CAIRO or not self.get_visible():
+            return []
+        bx, by, bw, bh = self.bounds
+        cr = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+        rects = []
+        for flight in self.flights:
+            callout = (flight.get("callout") or "").strip()
+            if callout:
+                x, y, w, h, _ext = self._badge_box(cr, flight["x"] * bw + 22, flight["y"] * bh + 18, callout, bw, bh)
+                rects.append((bx + x, by + y, w, h))
+        return rects
 
 
 class CoachingOverlay:
@@ -200,14 +225,23 @@ class CoachingOverlay:
         self.windows = {}
         self.draw_window = None
         self.bounds = (0, 0, 1280, 800)
+        self.avoid_rects = []
 
     def set_bounds(self, x, y, width, height):
         self.bounds = (int(x), int(y), max(1, int(width)), max(1, int(height)))
 
+    def avoid(self, rects):
+        """Keeps every card clear of these places on screen, such as the pointer's label."""
+        rects = [tuple(rect) for rect in rects]
+        if rects == self.avoid_rects:
+            return
+        self.avoid_rects = rects
+        for win in self.windows.values():
+            self._place(win)
+
     def update(self, annotations):
         live_ids = set()
         draw_shapes = []
-        bx, by, bw, bh = self.bounds
         for idx, item in enumerate(annotations or []):
             aid = item["id"]
             live_ids.add(aid)
@@ -215,16 +249,18 @@ class CoachingOverlay:
                 draw_shapes.extend(item["shapes"])
             win = self.windows.get(aid)
             if win is None:
-                win = self._build_card(aid, item, idx, bx, by, bw, bh)
+                win = self._build_card(aid, item, idx)
                 self.windows[aid] = win
             else:
+                win._item, win._index = item, idx
                 self._refresh_card(win, item)
+                self._place(win)
         for gone in list(self.windows.keys()):
             if gone not in live_ids:
                 self.windows.pop(gone).destroy()
         self._update_shapes(draw_shapes)
 
-    def _build_card(self, aid, item, idx, bx, by, bw, bh):
+    def _build_card(self, aid, item, idx):
         win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         win.set_decorated(False)
         win.set_keep_above(True)
@@ -232,21 +268,48 @@ class CoachingOverlay:
         win.set_skip_taskbar_hint(True)
         win.set_skip_pager_hint(True)
         win.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+        # Rounded corners need a window that can be clear outside them, or they show black.
+        win._rounded = setup_rgba(win, paintable=False)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin=12)
         win.add(box)
         win._body_box = box
         win._aid = aid
+        win._item, win._index = item, idx
         self._refresh_card(win, item)
-        anchor = item.get("anchor")
-        if anchor:
-            px = int(bx + max(16, min(bw - 320, anchor["x"] + 16)))
-            py = int(by + max(16, min(bh - 160, anchor["y"] + 16)))
-        else:
-            px = int(bx + bw - 340)
-            py = int(by + 90 + idx * 120)
-        win.move(px, py)
+        self._place(win)
         win.show_all()
         return win
+
+    def _place(self, win):
+        """Puts a card where the Windows app would, at the size GTK draws it, and clear of the pointer's label."""
+        item = win._item
+        bx, by, bw, bh = self.bounds
+        natural = win.get_preferred_size()[1]
+        w, h = max(1, natural.width), max(1, natural.height)
+        frame, anchor = item.get("frame"), item.get("anchor")
+        if frame and anchor:
+            # The core sized the card from estimated text, so the side facing the control stays where it put it.
+            x = frame["x"] + frame["width"] - w if frame["x"] + frame["width"] / 2 < anchor["x"] * bw else frame["x"]
+            y = frame["y"] + frame["height"] - h if frame["y"] + frame["height"] / 2 < anchor["y"] * bh else frame["y"]
+        elif frame:
+            x = frame["x"] + (frame["width"] - w) / 2
+            y = frame["y"] + (frame["height"] - h) / 2
+        else:
+            x, y = bw - 340, 90 + win._index * 120
+        x = max(CARD_MARGIN, min(bw - w - CARD_MARGIN, x))
+        y = max(CARD_MARGIN, min(bh - h - CARD_MARGIN, y))
+        for _ in self.avoid_rects:
+            hit = next((rect for rect in self.avoid_rects if overlaps((bx + x, by + y, w, h), rect)), None)
+            if hit is None:
+                break
+            below, above = hit[1] + hit[3] - by + CARD_GAP, hit[1] - by - CARD_GAP - h
+            if below + h <= bh - CARD_MARGIN:
+                y = below
+            elif above >= CARD_MARGIN:
+                y = above
+            else:
+                break
+        win.move(int(round(bx + x)), int(round(by + y)))
 
     def _refresh_card(self, win, item):
         box = win._body_box
@@ -256,8 +319,9 @@ class CoachingOverlay:
         css = Gtk.CssProvider()
         bg = style.get("background", "#FFFFFF")
         fg = style.get("color", "#171A20")
+        radius = 12 if win._rounded else 0
         css.load_from_data(
-            f"window {{ background-color: {bg}; color: {fg}; border: 1px solid #D6DEE7; border-radius: 12px; }}".encode()
+            f"window {{ background-color: {bg}; color: {fg}; border: 1px solid #D6DEE7; border-radius: {radius}px; }}".encode()
         )
         win.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 

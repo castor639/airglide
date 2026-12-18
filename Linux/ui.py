@@ -826,6 +826,7 @@ class DesktopApp:
         self._sync_bar_visibility()
         if not self.concealed:
             self.guidance.set_flights(flights)
+            self.coaching.avoid(self.guidance.label_rects())
 
         for cb in list(self.on_state_callbacks):
             cb(state)
