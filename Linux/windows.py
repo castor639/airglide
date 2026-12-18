@@ -76,7 +76,7 @@ class PermissionsWindow(Gtk.Window):
                 btn = Gtk.Button(label=row["actionLabel"])
                 btn.set_sensitive(not row.get("busy"))
                 kind = row["kind"]
-                if kind == "microphone":
+                if row.get("opensSettings"):
                     btn.connect("clicked", lambda _b, k=kind: self.send_cmd("permissions-settings", {"kind": k}))
                 elif row["actionLabel"] == "Relaunch":
                     btn.connect("clicked", lambda _b: self.send_cmd("permissions-relaunch"))

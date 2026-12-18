@@ -168,6 +168,26 @@ class MarkWidget(Gtk.Box):
         return False
 
 
+class SteadyBox(Gtk.Box):
+    """A column that keeps the widest width its parts have had, so its window keeps one width."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.parts = ()
+        self.width = 0
+
+    def do_get_preferred_width(self):
+        minimum, natural = Gtk.Box.do_get_preferred_width(self)
+        # GTK measures only what is showing, so each part is measured while it is and the widest width stays.
+        for part in self.parts:
+            if part.get_visible():
+                self.width = max(self.width, part.get_preferred_width()[1])
+        if not self.width:
+            return minimum, natural
+        width = max(self.width, minimum)
+        return width, width
+
+
 class AssistantBar(Gtk.Window):
     """One floating assistant bar: mark, expandable composer, status, reply bubble, and review card."""
 
@@ -176,6 +196,8 @@ class AssistantBar(Gtk.Window):
         self.ctrl = app_ctrl
         self.worker_id = worker_id
         self.is_primary = is_primary
+        # A Wayland desktop places the bar itself and keeps its left edge when it changes size.
+        self.wayland = bool(getattr(app_ctrl, "wayland", False))
         self.syncing = False
         self.expanded = False
         self.busy = False
@@ -194,6 +216,7 @@ class AssistantBar(Gtk.Window):
         self.set_resizable(False)
         self.see_through = False
         self.shape_pending = False
+        self.passthrough = False
         if HAS_CAIRO:
             self.see_through = overlays.setup_rgba(self)
             self.connect("draw", self._draw_transparent)
@@ -202,7 +225,7 @@ class AssistantBar(Gtk.Window):
         self.connect("leave-notify-event", self._on_leave)
         self.connect("delete-event", self._on_delete)
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        root = (SteadyBox if self.wayland else Gtk.Box)(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         root.set_margin_top(4)
         root.set_margin_bottom(6)
         root.set_margin_start(8)
@@ -344,6 +367,11 @@ class AssistantBar(Gtk.Window):
         # update() hides the parts a worker doesn't use. Showing the rest now keeps present() from mapping an empty window.
         root.show_all()
 
+        # On Wayland a change of width moves the mark, and the bar can't move itself back, so it keeps the composer's width.
+        if self.wayland:
+            root.parts = (self.composer, self.review_box, self.usage_box)
+            root.get_preferred_width()
+
         # Only what the bar draws takes clicks. The clear space around it belongs to the windows below, as on Windows.
         self.input_parts = (mark_layer, self.composer, self.status_box, self.heard_lbl, self.reply_box, self.review_box, self.usage_box)
         if self.see_through:
@@ -366,12 +394,19 @@ class AssistantBar(Gtk.Window):
     def _shape_input(self):
         self.shape_pending = False
         region = cairo.Region()
-        for part in self.input_parts:
-            if part.get_visible():
-                a = part.get_allocation()
-                region.union(cairo.RectangleInt(a.x, a.y, a.width, a.height))
+        if not self.passthrough:
+            for part in self.input_parts:
+                if part.get_visible():
+                    a = part.get_allocation()
+                    region.union(cairo.RectangleInt(a.x, a.y, a.width, a.height))
         self.input_shape_combine_region(region)
         return False
+
+    def set_passthrough(self, passthrough):
+        """Lets every click through to the windows below while the bar stays where it is."""
+        if passthrough != self.passthrough:
+            self.passthrough = passthrough
+            self._shape_input()
 
     def _draw_transparent(self, _widget, cr):
         if not HAS_CAIRO:
@@ -446,6 +481,12 @@ class AssistantBar(Gtk.Window):
         if not dragging and math.hypot(dx, dy) >= 6:
             dragging = True
             self.drag_start = (sx, sy, wx, wy, True)
+            if self.wayland:
+                # Only the desktop can move a window there. It takes the drag from here and ends it on release.
+                self.drag_start = None
+                self.docked_pos = (wx, wy)
+                self.begin_move_drag(1, int(event.x_root), int(event.y_root), event.time)
+                return True
         if dragging:
             nx, ny = int(wx + dx), int(wy + dy)
             self.docked_pos = (nx, ny)
@@ -659,6 +700,8 @@ class DesktopApp:
         self.state = None
         self.concealed = False
         self.bars_hidden = False
+        # Bars that stepped aside to give the keyboard back to the app a request works in.
+        self.aside = set()
         self.bars = {}
         self.bar_order = []
         self.viewers = {}
@@ -692,7 +735,8 @@ class DesktopApp:
         # Use Gtk.StatusIcon when available; Wayland/minimal desktops still have mark right-click menu.
         try:
             icon_path = str(shell.BASE / "airglide.svg")
-            if hasattr(Gtk, "StatusIcon"):
+            # GTK's tray icon is an X11 window. Asking a Wayland display for one only logs an error.
+            if hasattr(Gtk, "StatusIcon") and "Wayland" not in type(Gdk.Display.get_default()).__name__:
                 tray = Gtk.StatusIcon.new_from_file(icon_path)
                 tray.set_tooltip_text("Airglide · Ctrl+Alt+G")
                 tray.connect("activate", lambda _t: self.send("toggle"))
@@ -748,7 +792,9 @@ class DesktopApp:
             self._sync_bar_visibility()
         elif name == "yield":
             self._yield_focus()
-        elif name == "outline" and data:
+        elif name == "forward":
+            self._bring_forward()
+        elif name == "outline" and data and not self.wayland:
             self.guidance.show_outline(data)
         elif name == "view" and data:
             key = data["key"]
@@ -850,7 +896,7 @@ class DesktopApp:
                 Gtk.main_iteration_do(False)
             return True
         if name == "yield":
-            self._yield_focus()
+            self._step_aside()
             return True
         if name == "launch":
             return shell.launch_desktop_app(str(data or ""))
@@ -873,6 +919,36 @@ class DesktopApp:
         for bar in self.bars.values():
             if bar.get_visible() and bar.get_window():
                 bar.get_window().lower()
+
+    def _step_aside(self):
+        """Gives the keyboard back to the app that had it before a bar took it. The bar returns with the result."""
+        self._yield_focus()
+        # A Wayland app can't hand the keyboard to another app. The desktop gives it back once the bar that has it is gone.
+        holders = {wid for wid, bar in self.bars.items() if bar.get_visible() and bar.is_active()}
+        if not holders:
+            return
+        self.aside |= holders
+        self._sync_bar_visibility()
+        display = Gdk.Display.get_default()
+        if display:
+            display.flush()
+
+    def toggle(self):
+        """Ctrl+Alt+G. On Wayland other windows can cover the bars, and then they come forward instead of hiding."""
+        shown = [bar for bar in self.bars.values() if bar.get_visible()]
+        forward = self.wayland and bool(shown) and not any(bar.is_active() for bar in shown)
+        self.send("toggle", {"forward": True} if forward else None)
+
+    def _bring_forward(self):
+        # Wayland raises a window and gives it the keyboard only as it maps it.
+        shown = [bar for bar in self.bars.values() if bar.get_visible()]
+        for bar in shown:
+            bar.hide()
+        # The bar mapped last gets the keyboard, so that is the selected one.
+        shown.sort(key=lambda bar: bool(bar.last_state and bar.last_state.get("selected")))
+        for bar in shown:
+            bar.show_all()
+            bar.update(bar.last_state or {}, self.state or {})
 
     def _apply_state(self, state):
         self.state = state
@@ -898,6 +974,10 @@ class DesktopApp:
             if item.get("flight"):
                 flights.append(item["flight"])
 
+        # A bar that stepped aside comes back with a review to answer, or once its work is done.
+        self.aside &= set(live_ids)
+        if not state.get("visible") or any(item.get("review") for item in assistants) or not any(item.get("busy") for item in assistants):
+            self.aside.clear()
         self._arrange_bars()
         self._sync_bar_visibility()
         # Raised only after it is placed and shown, so it doesn't flash in a corner or appear during a capture.
@@ -905,7 +985,8 @@ class DesktopApp:
             opened.present()
             opened.entry.grab_focus()
         if not self.concealed:
-            self.guidance.set_flights(flights)
+            # A Wayland window can't be placed over the whole screen, so its pointer would land in a corner.
+            self.guidance.set_flights([] if self.wayland else flights)
             self.coaching.avoid(self.guidance.label_rects())
 
         for cb in list(self.on_state_callbacks):
@@ -930,9 +1011,13 @@ class DesktopApp:
             bar.move(int(center - width / 2), int(by + 10 + row * 180))
 
     def _sync_bar_visibility(self):
-        show = bool(self.state and self.state.get("visible")) and not self.concealed and not self.bars_hidden
-        for bar in self.bars.values():
-            if show:
+        # The desktop places a Wayland window again each time it maps, so there bars stay put for input and let it through.
+        through = self.bars_hidden and self.wayland and HAS_CAIRO
+        show = bool(self.state and self.state.get("visible")) and not self.concealed and (through or not self.bars_hidden)
+        for wid, bar in self.bars.items():
+            if HAS_CAIRO:
+                bar.set_passthrough(through)
+            if show and wid not in self.aside:
                 if not bar.get_visible():
                     bar.show_all()
                     bar.update(bar.last_state or {}, self.state or {})

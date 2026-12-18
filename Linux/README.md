@@ -84,7 +84,10 @@ Settings live in `$XDG_DATA_HOME/Airglide` (normally `~/.local/share/Airglide`).
 | Pointing at named controls | Yes | No |
 | Minimizing, maximizing and switching windows | Yes | No |
 | Ctrl+Alt+G from any app | Yes | Add a shortcut for `airglide --toggle` in your desktop's keyboard settings |
+| Keeping the bar above other windows | Yes | No. Ctrl+Alt+G brings it forward |
 | Stopping everything with a double Escape | Yes | Use **Stop All** |
+
+On Wayland the desktop decides where the bar goes. Drag the mark to move it. When a request acts in another app, the bar steps aside so that app gets the keyboard back, then returns with the result.
 
 Requests act on the app you were using. Try `open Firefox`, `scroll down`, `point to Save in Text Editor`, `click Save in Text Editor` or `type hello`. Opening an app, scrolling, pointing and clicking a control in an app you name happen at once. Typing, pressing keys, undoing and closing a window show a review first. Choose **Allow once** (Alt+A) or **Decline** (Alt+D or Escape). Sending, deleting, paying, installing, terminals, password fields and system settings ask every time. [The Windows guide](../Windows/README.md#try-it-offline) describes the shared commands in more detail.
 

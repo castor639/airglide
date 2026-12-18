@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -135,6 +137,15 @@ def node_frame(Atspi, node, origin=None):
         return [0.0, 0.0, 0.0, 0.0]
 
 
+def window_id(pid, win):
+    """A number for a window while it is open. Its accessible keeps its object path when its title changes."""
+    return zlib.crc32(f"{pid} {getattr(win, 'path', None) or win.get_name() or ''}".encode()) & 0x7FFFFFFF
+
+
+def described(pid, app_name, win):
+    return {"id": window_id(pid, win), "pid": pid, "title": win.get_name() or "", "name": app_name}
+
+
 def window_origin(win, args):
     """GTK 4 knows where its controls are only within their window, so it needs to be told where the window is.
 
@@ -221,8 +232,23 @@ class Helper:
 
     def ensure_remote(self, screen=False, pointer=False):
         if self.remote is None:
+            before = self.op_front(None)
             self.remote = portal.Remote(screen=screen, pointer=pointer, control=True)
+            self.settle(before)
         return self.remote
+
+    def settle(self, before, limit=2.0):
+        """The desktop's prompt for a grant takes the keyboard. Input sent as it closes would go nowhere, so this
+        waits until the window that had the keyboard before has it again."""
+        if before is None:
+            time.sleep(0.3)
+            return
+        deadline = time.monotonic() + limit
+        while time.monotonic() < deadline:
+            front = self.op_front(None)
+            if front and front["id"] == before["id"]:
+                return
+            time.sleep(0.05)
 
     def op_reach(self, _args):
         if WAYLAND:
@@ -347,13 +373,20 @@ class Helper:
             try:
                 state = win.get_state_set()
                 if state.contains(Atspi.StateType.ACTIVE) and state.contains(Atspi.StateType.SHOWING):
-                    title = win.get_name() or ""
-                    return {
-                        "id": hash((app_pid, title)) & 0x7FFFFFFF,
-                        "pid": app_pid,
-                        "title": title,
-                        "name": app_name,
-                    }
+                    return described(app_pid, app_name, win)
+            except GLib.Error:
+                continue
+        return None
+
+    def op_window(self, args):
+        """A window that was in front, as it is now. Its title can change while Airglide has the keyboard."""
+        if not self.atspi:
+            return None
+        wid = int(args.get("id", 0))
+        for app_pid, app_name, win in self.find_app_windows(int(args.get("pid", 0))):
+            try:
+                if window_id(app_pid, win) == wid:
+                    return described(app_pid, app_name, win)
             except GLib.Error:
                 continue
         return None

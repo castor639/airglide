@@ -59,6 +59,19 @@ static class Platform
 
     public static void Forget() => seen = default;
 
+    /// A window that was in front, as its app describes it now. Under Wayland its title can change while Airglide
+    /// has the keyboard, and nothing says so. Nothing when it is gone.
+    public static XWindow? Now(XWindow window)
+    {
+        if (!Wayland) return window;
+        try
+        {
+            return Agent.Call("window", new { pid = window.Pid, id = (long)window.Id }) is { } found
+                ? window with { Title = found["title"]!.GetValue<string>() } : null;
+        }
+        catch (UserIssue) { return window; }
+    }
+
     /// The program a process runs.
     public static string? Executable(int pid)
     {
@@ -282,8 +295,8 @@ sealed partial class Desktop
                 previous = lastExternal = front.Id;
                 return remembered = front;
             }
-            // A Wayland window cannot be looked up again, so the last one that was in front stands for itself.
-            if (Platform.Wayland) return remembered;
+            // Wayland doesn't say which window was in front before Airglide's, so the last one seen stands for it.
+            if (Platform.Wayland) return remembered = remembered is { } last ? Platform.Now(last) : null;
             var windows = Platform.Windows();
             foreach (nint recent in new[] { lastExternal, previous })
                 if (windows.Find(window => window.Id == recent) is { Ordinary: true } last) return last;

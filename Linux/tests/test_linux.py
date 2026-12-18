@@ -359,8 +359,10 @@ class LinuxTests(unittest.TestCase):
             lambda: any(b.get_mapped() and b.mark.get_mapped() and b.entry.get_mapped() for b in desktop_app.bars.values()),
             8.0))
 
-    def _primary_bar(self):
+    def _primary_bar(self, wayland=False):
         desktop_app = ui.DesktopApp(gtk_app(), skip_welcome=True)
+        # The bars come with the first state, so they are made the way a Wayland session makes them.
+        desktop_app.wayland = desktop_app.wayland or wayland
         self.addCleanup(desktop_app.quit)
         self.assertTrue(pump_until(lambda: any(b.mark.get_mapped() for b in desktop_app.bars.values()), 8.0))
         pump_until(lambda: False, 0.5)
@@ -395,6 +397,110 @@ class LinuxTests(unittest.TestCase):
         mark = bar.mark.get_allocation()
         self.assertTrue(shapes[-1].contains_point(mark.x + mark.width // 2, mark.y + mark.height // 2))
         self.assertFalse(shapes[-1].contains_point(1, 1))
+        bar.set_passthrough(True)
+        self.assertFalse(shapes[-1].contains_point(mark.x + mark.width // 2, mark.y + mark.height // 2))
+
+    def test_wayland_bar_steps_aside_for_the_app_a_request_works_in(self):
+        bar = self._primary_bar(wayland=True)
+        desktop_app = bar.ctrl
+        flights = []
+        desktop_app.guidance.set_flights = flights.append
+
+        def state(**changes):
+            copy = json.loads(json.dumps(desktop_app.state))
+            copy["assistants"][0].update(changes)
+            return copy
+
+        working = state(busy=True, flight={"x": 0.0, "y": 0.0, "callout": "7"})
+        desktop_app._apply_state(working)
+        # No window can cover a Wayland screen, so the pointer is not drawn in a corner of one.
+        self.assertEqual(flights[-1], [])
+        # Input goes through a bar that stays put, as the desktop would place it anew once hidden.
+        desktop_app.on_event("bars", False)
+        self.assertEqual((bar.get_visible(), bar.passthrough), (True, True) if ui.HAS_CAIRO else (False, False))
+        desktop_app.on_event("bars", True)
+        self.assertEqual((bar.get_visible(), bar.passthrough), (True, False))
+        # A bar without the keyboard stays.
+        bar.is_active = lambda: False
+        desktop_app.on_ask("yield", None)
+        self.assertTrue(bar.get_visible())
+        # The one with it steps aside, so the desktop gives the keyboard back to the app the person was using.
+        bar.is_active = lambda: True
+        desktop_app.on_ask("yield", None)
+        self.assertFalse(bar.get_visible())
+        desktop_app.on_event("bars", False)
+        desktop_app.on_event("bars", True)
+        desktop_app._apply_state(working)
+        self.assertFalse(bar.get_visible())
+        # It comes back to ask, and once the work is done.
+        desktop_app._apply_state(state(busy=True, review={"id": 7, "title": "Approve action once"}))
+        self.assertTrue(bar.get_visible())
+        desktop_app.on_ask("yield", None)
+        self.assertFalse(bar.get_visible())
+        desktop_app._apply_state(state(busy=False))
+        self.assertTrue(bar.get_visible())
+
+    def test_wayland_shortcut_brings_a_covered_bar_forward(self):
+        bar = self._primary_bar(wayland=True)
+        desktop_app = bar.ctrl
+        maps = []
+        bar.connect("map", lambda *_: maps.append(True))
+        # Other windows cover a Wayland bar that doesn't have the keyboard. Mapping it again brings it up, still open.
+        bar.is_active = lambda: False
+        desktop_app.toggle()
+        self.assertTrue(pump_until(lambda: maps and desktop_app.state.get("visible") and bar.expanded, 5.0))
+        # From the bar itself the shortcut hides it.
+        bar.is_active = lambda: True
+        desktop_app.toggle()
+        self.assertTrue(pump_until(lambda: not desktop_app.state.get("visible"), 5.0))
+
+    def test_wayland_bar_keeps_its_width_and_the_desktop_moves_it(self):
+        bar = self._primary_bar(wayland=True)
+        desktop_app = bar.ctrl
+        snapshot = json.loads(json.dumps(desktop_app.state))
+        widths = []
+        for compact, reply in ((True, None), (False, None), (True, {"text": "A reply that runs on for a while. " * 6})):
+            snapshot["compact"] = compact
+            snapshot["assistants"][0].update(selected=True, reply=reply)
+            desktop_app._apply_state(json.loads(json.dumps(snapshot)))
+            widths.append(bar.get_preferred_width()[1])
+        # The desktop keeps the bar's left edge, so any other width would move the mark.
+        self.assertEqual(len(set(widths)), 1, widths)
+
+        sent, moves = [], []
+        desktop_app.send = lambda cmd, data=None: sent.append(cmd)
+        bar.begin_move_drag = lambda *args: moves.append(args)
+        bar._on_mark_press(None, types.SimpleNamespace(button=1, x_root=100.0, y_root=100.0, time=5))
+        bar._on_mark_motion(None, types.SimpleNamespace(x_root=103.0, y_root=100.0, time=6))
+        self.assertEqual(moves, [])
+        bar._on_mark_motion(None, types.SimpleNamespace(x_root=120.0, y_root=100.0, time=7))
+        self.assertEqual(moves, [(1, 120, 100, 7)])
+        bar._on_mark_release(None, types.SimpleNamespace(button=1))
+        self.assertNotIn("click-mark", sent)
+
+    def test_wayland_window_keeps_its_id_when_its_title_changes(self):
+        import agent
+        win = types.SimpleNamespace(path="/org/gnome/TextEditor/a11y/1", get_name=lambda: "hello (Draft) - Text Editor")
+        first = agent.window_id(42, win)
+        # Typing renames the document, and with it the window the request was read for.
+        win.get_name = lambda: "helloworld (Draft) - Text Editor"
+        self.assertEqual(agent.window_id(42, win), first)
+        helper = agent.Helper.__new__(agent.Helper)
+        helper.atspi = types.SimpleNamespace()
+        helper.find_app_windows = lambda pid=None: [(42, "Text Editor", win)]
+        self.assertEqual(helper.op_window({"pid": 42, "id": first})["title"], "helloworld (Draft) - Text Editor")
+        self.assertIsNone(helper.op_window({"pid": 42, "id": first + 1}))
+
+    def test_input_waits_for_the_window_a_portal_prompt_covered(self):
+        import agent
+        helper = agent.Helper.__new__(agent.Helper)
+        helper.remote = None
+        # In front before the prompt, then the prompt itself, another window, and the first one again.
+        fronts = [{"id": 1}, None, {"id": 7}, {"id": 1}]
+        helper.op_front = lambda _args: fronts.pop(0) if fronts else {"id": 1}
+        with patch.object(agent.portal, "Remote", lambda **_kw: "granted"):
+            self.assertEqual(helper.ensure_remote(), "granted")
+        self.assertEqual(fronts, [])
 
     def test_gtk4_controls_are_placed_inside_their_window(self):
         import agent

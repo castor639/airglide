@@ -146,16 +146,18 @@ def reveal_file(path):
 
 
 def open_desktop_settings(pane):
-    """Best-effort launch of the desktop's sound or privacy settings."""
-    panel = "sound" if "mic" in (pane or "").lower() else "privacy"
+    """Best-effort launch of the desktop's sound, keyboard or privacy settings."""
+    pane = (pane or "").lower()
+    panel = "sound" if "mic" in pane else "keyboard" if pane == "keyboard" else "privacy"
+    kde = {"sound": "kcm_pulseaudio", "keyboard": "kcm_keys"}.get(panel, "")
     candidates = [
         ["gnome-control-center", panel],
-        ["systemsettings5", "kcm_pulseaudio" if panel == "sound" else ""],
-        ["systemsettings", "kcm_pulseaudio" if panel == "sound" else ""],
-        ["pavucontrol"],
+        ["systemsettings5", kde],
+        ["systemsettings", kde],
+        ["pavucontrol"] if panel == "sound" else ["xfce4-keyboard-settings"] if panel == "keyboard" else [],
         ["xfce4-settings-manager"],
     ]
-    for command in candidates:
+    for command in filter(None, candidates):
         exe = shutil.which(command[0])
         if exe:
             args = [part for part in command[1:] if part]

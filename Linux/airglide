@@ -70,13 +70,14 @@ def main():
         def on_state(state):
             if not state.get("visible"):
                 return
+            # A question Airglide answers itself, so the check touches no other app and needs no permission.
             if not sent["asked"]:
                 sent["asked"] = True
-                inst.send("submit", {"text": "calculate 8*7", "spoken": False})
+                inst.send("submit", {"text": "Can you hear me?", "spoken": False})
                 return
             for assistant in state.get("assistants") or []:
                 reply = assistant.get("reply")
-                if reply and "8*7 = 56" in reply.get("text", ""):
+                if reply and "I can read your message" in reply.get("text", ""):
                     print("Airglide OK", "Wayland" if inst.wayland else "X11")
                     controller["status"] = 0
                     inst.quit()
@@ -104,7 +105,7 @@ def main():
         inst = start_controller()
         if already:
             if "--toggle" in argv or not argv:
-                inst.send("toggle")
+                inst.toggle()
         elif "--toggle" in argv:
             inst.send("open", {"expand": True})
         return 0

@@ -27,6 +27,10 @@ sealed class App : IDisposable
     bool disposed;
     string offline = "";
 
+    // Wayland leaves the bar where the desktop puts it, and Ctrl+Alt+G works only once the person adds it.
+    const string WaylandHowTo = "Click the two strokes near the top of the screen, then type. For Ctrl+Alt+G, add a shortcut " +
+        "that runs airglide --toggle in your keyboard settings. To talk, press Ctrl+D or the microphone button and wait for Listening.";
+
     // Sub-window controllers (non-null while open)
     PermissionsCoordinator? permissions;
     bool permissionsFirstRun;
@@ -119,7 +123,7 @@ sealed class App : IDisposable
         if (!Platform.Wayland && X11.Live != null)
         {
             x11Watch = new X11Watch();
-            x11Watch.Shortcut += () => loop.Post(Toggle);
+            x11Watch.Shortcut += () => loop.Post(() => Toggle());
             x11Watch.FrontChanged += () => loop.Post(OnFrontChanged);
             x11Watch.Escape += down => loop.Post(() => escapeKeys.Seen(down));
             x11Watch.Person += () => loop.Post(QueueState);
@@ -131,7 +135,7 @@ sealed class App : IDisposable
             if (Platform.Wayland || X11.Live == null) return false;
             if (x11Watch != null) return LinuxPermissions.Shortcut;
             x11Watch = new X11Watch();
-            x11Watch.Shortcut += () => loop.Post(Toggle);
+            x11Watch.Shortcut += () => loop.Post(() => Toggle());
             x11Watch.FrontChanged += () => loop.Post(OnFrontChanged);
             x11Watch.Escape += down => loop.Post(() => escapeKeys.Seen(down));
             x11Watch.Person += () => loop.Post(QueueState);
@@ -510,9 +514,17 @@ sealed class App : IDisposable
 
     // Main bar operations matching Windows/Airglide.cs
 
-    void Toggle()
+    void Toggle(bool forward = false)
     {
-        if (visible) HideSession();
+        // On Wayland other windows can cover the bars. Then they come forward, as hiding them would also stop their work.
+        if (visible && forward)
+        {
+            // Noted before the bars come forward, while the app the person was using still has the keyboard.
+            Desktop.NoteForeground();
+            Shell.Send("forward");
+            Open(expand: true);
+        }
+        else if (visible) HideSession();
         else Open(expand: true);
     }
 
@@ -609,7 +621,10 @@ sealed class App : IDisposable
                 : kind == PermissionKind.SpeechRecognition ? (LinuxPermissions.Installing ? "Installing…" : "Not installed")
                 : kind == PermissionKind.Shortcut ? (Platform.Wayland ? "Set in desktop settings" : "In use by another app")
                 : "Off";
+            // A Wayland desktop keeps its shortcuts to itself, so the row opens the settings where one is added.
+            bool waylandShortcut = Platform.Wayland && kind == PermissionKind.Shortcut;
             string actionLabel = kind == PermissionKind.Microphone ? "Sound settings"
+                : waylandShortcut ? "Keyboard settings"
                 : status.Grant.IsGranted ? ""
                 : kind == PermissionKind.SpeechRecognition ? (LinuxPermissions.Installing ? "Installing…" : "Install")
                 : status.NeedsRelaunch ? "Relaunch"
@@ -623,6 +638,7 @@ sealed class App : IDisposable
                 state = stateText,
                 hint = LinuxPermissions.Hint(kind, snap),
                 actionLabel,
+                opensSettings = kind == PermissionKind.Microphone || waylandShortcut,
                 busy = kind == PermissionKind.SpeechRecognition && LinuxPermissions.Installing
             });
         }
@@ -634,7 +650,7 @@ sealed class App : IDisposable
             title = FirstRun.Title,
             heading = FirstRun.Heading,
             subheading = FirstRun.Subheading,
-            howTo = FirstRun.HowTo,
+            howTo = Platform.Wayland ? WaylandHowTo : FirstRun.HowTo,
             examples = FirstRun.Examples.Select(FirstRun.Line).ToArray(),
             sectionHeading = Platform.Wayland ? "What your Wayland desktop allows" : "What your Linux desktop allows",
             rows,
@@ -644,7 +660,7 @@ sealed class App : IDisposable
             automatic = AccessSetup.Automatic(),
             status = permissions.StatusMessage,
             firstRun = permissionsFirstRun,
-            again = "Open this again from the tray or mark menu → Permissions."
+            again = Platform.Wayland ? "Open this again from the mark menu → Permissions." : "Open this again from the tray or mark menu → Permissions."
         });
     }
 
@@ -1084,7 +1100,7 @@ sealed class App : IDisposable
                 if (data?["displays"] is JsonArray list) ApplyDisplays(list);
                 break;
 
-            case "toggle": Toggle(); break;
+            case "toggle": Toggle(forward: data?["forward"]?.GetValue<bool>() == true); break;
             case "toggle-command": ToggleCommand(); break;
             case "open": Open(expand: data?["expand"]?.GetValue<bool>() ?? true, target: FindWorker(Str(data, "id"))); break;
             case "hide": HideSession(); break;
@@ -1141,6 +1157,9 @@ sealed class App : IDisposable
                 if (FindWorker(Str(data, "id")) is { } hw)
                 {
                     bool over = data?["over"]?.GetValue<bool>() == true;
+                    // Wayland says nothing when another app comes to the front. The one in front as the pointer
+                    // reaches a bar is the one the person was using, before the bar takes the keyboard.
+                    if (over && Platform.Wayland) Desktop.NoteForeground();
                     hovered[hw.Id] = over;
                     session.Hover(hw, over);
                 }
@@ -1210,7 +1229,10 @@ sealed class App : IDisposable
                 break;
             case "permissions-settings":
                 if (permissions != null && PermissionKind.AllCases.FirstOrDefault(k => k.RawValue == Str(data, "kind")) is { } sk)
-                    permissions.OpenSettings(sk);
+                {
+                    if (Platform.Wayland && sk == PermissionKind.Shortcut) _ = Shell.Ask("settings", "keyboard");
+                    else permissions.OpenSettings(sk);
+                }
                 break;
             case "permissions-relaunch": permissions?.RelaunchApp(); break;
             case "permissions-automatic":
