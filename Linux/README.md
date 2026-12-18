@@ -48,6 +48,7 @@ The rest is optional. These are the Ubuntu and Debian names.
 | Spoken replies | `espeak-ng gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good` |
 | Saving API keys | `libsecret-tools` and an unlocked keyring |
 | Movie editor | `ffmpeg` |
+| Playing exports in the movie editor | `gir1.2-gstreamer-1.0 gstreamer1.0-plugins-good gstreamer1.0-libav` |
 
 Without the Wayland streaming plugins, Airglide falls back to the interactive Screenshot portal. Its availability and saved-file behavior depend on the desktop.
 
@@ -105,7 +106,7 @@ Run `./airglide --movie clip.mp4` and type an edit. The editor opens with the fi
 - `set saturation to 150`, then `actually go back`
 - `export this as Solar Flare`
 
-**Show Export** opens the finished file's folder. The Linux editor shows stills and does not play video yet.
+**Play** plays the last export in the editor. Without GStreamer's video decoders it opens in `ffplay` or your video player instead. **Show Export** opens the finished file's folder.
 
 ## Development and tests
 

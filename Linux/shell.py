@@ -99,6 +99,23 @@ def open_path_or_uri(target):
         return None
 
 
+def play_outside(uri):
+    """Plays a clip in ffplay, which comes with ffmpeg, or else in the desktop's video player."""
+    path = Gio.File.new_for_uri(uri).get_path()
+    player = shutil.which("ffplay")
+    if player and path:
+        try:
+            subprocess.Popen([player, "-autoexit", "-loglevel", "error", path], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except OSError:
+            pass
+    try:
+        return bool(Gio.AppInfo.launch_default_for_uri(uri, None))
+    except GLib.Error:
+        return False
+
+
 def reveal_file(path):
     """Show a file selected in the desktop file manager via FileManager1, or open its folder."""
     if not path:

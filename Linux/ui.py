@@ -715,6 +715,16 @@ class DesktopApp:
             win = self.movies.get(str(data["id"]))
             if win:
                 win.present()
+        elif name == "movie-play" and data:
+            win = self.movies.get(str(data["id"]))
+            if win:
+                win.play(data["url"])
+            else:
+                shell.play_outside(data["url"])
+        elif name == "movie-pause" and data:
+            win = self.movies.get(str(data["id"]))
+            if win:
+                win.stop_playback()
         elif name == "movie-close" and data:
             win = self.movies.pop(str(data["id"]), None)
             if win:

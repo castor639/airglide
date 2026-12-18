@@ -2,6 +2,7 @@
 import base64
 import math
 from pathlib import Path
+import threading
 
 try:
     import cairo
@@ -14,6 +15,8 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+
+import shell
 
 # As AnnotationLayout.Margin in the shared core: how close a card may come to the edge of the display.
 CARD_MARGIN = 20
@@ -504,6 +507,77 @@ class SideDeskWindow(Gtk.Window):
         self.show_all()
 
 
+PREVIEW_SIZE = (580, 360)
+
+
+class ClipPlayer:
+    """Plays a clip through GStreamer, with its sound, and hands each picture to the editor's preview."""
+
+    def __init__(self, uri, on_frame, on_end, on_error):
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+        Gst.init(None)
+        self.gst = Gst
+        self.on_frame, self.on_end, self.on_error = on_frame, on_end, on_error
+        self.lock = threading.Lock()
+        self.latest = None
+        self.waiting = False
+        self.pipeline = Gst.ElementFactory.make("playbin", None)
+        if self.pipeline is None:
+            raise RuntimeError("GStreamer has no playbin.")
+        # Pictures arrive at about the preview's width, in the clip's own shape.
+        pictures = Gst.parse_bin_from_description(
+            f"videoconvert ! videoscale ! video/x-raw,format=RGB,width={PREVIEW_SIZE[0] - 4},pixel-aspect-ratio=1/1 ! "
+            "appsink name=frames max-buffers=2 drop=true emit-signals=true", True)
+        pictures.get_by_name("frames").connect("new-sample", self._sample)
+        self.pipeline.set_property("video-sink", pictures)
+        self.pipeline.set_property("uri", uri)
+        bus = self.pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::eos", lambda *_: self._finish(self.on_end))
+        bus.connect("message::error", self._error)
+        if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            self.stop()
+            raise RuntimeError("GStreamer could not start the clip.")
+
+    def _sample(self, sink):
+        # GStreamer's own thread. Only the newest picture waits for the main loop.
+        sample = sink.emit("pull-sample")
+        if sample is not None:
+            caps = sample.get_caps().get_structure(0)
+            buffer = sample.get_buffer()
+            with self.lock:
+                self.latest = (buffer.extract_dup(0, buffer.get_size()), caps.get_value("width"), caps.get_value("height"))
+                show, self.waiting = not self.waiting, True
+            if show:
+                GLib.idle_add(self._show)
+        return self.gst.FlowReturn.OK
+
+    def _show(self):
+        with self.lock:
+            latest, self.latest, self.waiting = self.latest, None, False
+        if latest and self.pipeline is not None:
+            data, width, height = latest
+            self.on_frame(GdkPixbuf.Pixbuf.new_from_bytes(
+                GLib.Bytes.new(data), GdkPixbuf.Colorspace.RGB, False, 8, width, height, len(data) // max(1, height)))
+        return False
+
+    def _error(self, _bus, message):
+        error, _debug = message.parse_error()
+        self._finish(lambda: self.on_error(error.message))
+
+    def _finish(self, then):
+        if self.pipeline is not None:
+            self.stop()
+            then()
+
+    def stop(self):
+        pipeline, self.pipeline = self.pipeline, None
+        if pipeline is not None:
+            pipeline.get_bus().remove_signal_watch()
+            pipeline.set_state(self.gst.State.NULL)
+
+
 class MovieDeskWindow(Gtk.Window):
     """Airglide Studio movie editor window driven by Core's Studio."""
 
@@ -513,8 +587,10 @@ class MovieDeskWindow(Gtk.Window):
         self.send_cmd = send_cmd
         self.syncing = False
         self.sliders = {}
+        self.player = None
         self.set_default_size(860, 620)
         self.connect("delete-event", self._on_delete)
+        self.connect("destroy", lambda _w: self.stop_playback())
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=14)
         self.add(root)
@@ -558,8 +634,37 @@ class MovieDeskWindow(Gtk.Window):
         self.update_state(data)
 
     def _on_delete(self, *_):
+        self.stop_playback()
         self.send_cmd("movie-closed", {"id": self.movie_id})
         return False
+
+    def play(self, uri):
+        """Plays the export where the preview is, as the Windows editor does. Without a decoder for it, a player opens it."""
+        self.stop_playback()
+        try:
+            self.player = ClipPlayer(uri, self._show_frame, self._played, lambda _reason: self._play_outside(uri))
+        except (ImportError, ValueError, RuntimeError, GLib.Error):
+            self._play_outside(uri)
+
+    def stop_playback(self):
+        player, self.player = self.player, None
+        if player is not None:
+            player.stop()
+
+    def _show_frame(self, pixbuf):
+        width, height = pixbuf.get_width(), pixbuf.get_height()
+        factor = min(PREVIEW_SIZE[0] / max(1, width), PREVIEW_SIZE[1] / max(1, height), 1.0)
+        if factor < 1.0:
+            pixbuf = pixbuf.scale_simple(max(1, round(width * factor)), max(1, round(height * factor)), GdkPixbuf.InterpType.BILINEAR)
+        self.preview_img.set_from_pixbuf(pixbuf)
+
+    def _played(self):
+        # The last picture stays, as it does on Windows.
+        self.player = None
+
+    def _play_outside(self, uri):
+        self.player = None
+        shell.play_outside(uri)
 
     def _on_seek(self, scale):
         if self.syncing:
@@ -580,7 +685,7 @@ class MovieDeskWindow(Gtk.Window):
             self.status_lbl.set_text(data.get("status") or "")
 
             if data.get("preview"):
-                pixbuf = pixbuf_from_b64(data["preview"], (580, 360))
+                pixbuf = pixbuf_from_b64(data["preview"], PREVIEW_SIZE)
                 if pixbuf:
                     self.preview_img.set_from_pixbuf(pixbuf)
             if data.get("strip"):
