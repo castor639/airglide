@@ -99,7 +99,7 @@ For spoken replies, open **Settings…**, then **Voice…**. Turn on **Speak rep
 
 ## Movie editor
 
-Run `./airglide --movie clip.mp4` and type an edit. The editor opens with the first one.
+Run `./airglide --movie clip.mp4` and type an edit. The editor opens with the first one. You can also ask `open the editor` and choose a video.
 
 - `move the playhead to two seconds`, then `cut there`
 - `set saturation to 150`, then `actually go back`

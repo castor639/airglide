@@ -235,6 +235,24 @@ public class DesktopActionsTests
     });
 
     [Fact]
+    public void OpenTheEditorAsksForAClipEvenWithAnEditorAppInstalled() => MainActor.Run(async () =>
+    {
+        var editorApp = new[] { new AppEntry("Text Editor", "org.gnome.TextEditor.desktop") };
+        foreach (var installed in new[] { Array.Empty<AppEntry>(), editorApp })
+            foreach (string words in new[] { "open the editor", "Please open the editor", "open movie editor", "open video editor" })
+            {
+                var (session, desktop, _) = Sessions.Make();
+                session.Apps = () => AppCatalog.Merged(installed, Array.Empty<AppEntry>(), AppCatalog.BuiltInKnown);
+                session.Submit(words);
+                Assert.True(session.Current.Editing, words);
+                await session.Current.Settled(desktop.Clock);
+                // Without an editor window to pick a clip in, the movie editor stops here.
+                Assert.Equal("No clip selected.", session.Current.Error);
+                Assert.Empty(desktop.Calls);
+            }
+    });
+
+    [Fact]
     public void WordsInsteadOfAnActionAreAskedForOnceMoreStrictly()
     {
         foreach (var profile in Providers)
