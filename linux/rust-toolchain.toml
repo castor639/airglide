@@ -1,0 +1,5 @@
+# A release is built with exactly this compiler, so the same commit gives the same binary.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

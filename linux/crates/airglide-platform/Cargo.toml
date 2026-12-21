@@ -1,0 +1,23 @@
+[package]
+name = "airglide-platform"
+description = "Linux desktop backends for Airglide: Hyprland/Sway/portal/X11 topology, capture, input, AT-SPI2, clipboard, app launch, Secret Service."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+airglide-core.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zbus.workspace = true
+ashpd = { workspace = true, features = ["screenshot", "screencast", "remote_desktop"] }
+oo7.workspace = true
+x11rb.workspace = true
+freedesktop-desktop-entry.workspace = true
+image.workspace = true
+directories.workspace = true

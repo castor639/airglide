@@ -1,0 +1,16 @@
+[Unit]
+Description=Airglide desktop assistant
+Documentation=https://github.com/castor639/airglide
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+
+[Service]
+Type=simple
+# The path the README installs to. Change it if airglide lives somewhere else, such as /usr/bin.
+ExecStart=%h/.local/bin/airglide
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=graphical-session.target
