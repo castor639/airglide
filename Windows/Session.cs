@@ -50,10 +50,58 @@ partial class Bar
             }
         }
 
-        public bool CanControl => Permissions.CanControlDesktop;
-        public bool CanCapture => Permissions.CanCaptureScreen;
+        readonly LivePermissionClient live = new();
+        bool LivePreview => primary.session is { PreviewButtons: true, Terra: not null, Listening: true };
+        public bool CanControl => LivePreview ? live.ControlAvailable() : Permissions.CanControlDesktop;
+        public bool CanCapture => LivePreview ? LivePermissionClient.CaptureAvailable() : Permissions.CanCaptureScreen;
         public Desktop Display(Airglide.Worker worker) => For(worker).desktop;
         public Workspace Read(Desktop display) => new(display);
+        // Hash the full-color crops the model saw. A changed icon, color, focus
+        // border, position or size invalidates the description for the entire set.
+        public string? ButtonImageKey(byte[] jpeg, CGRect bounds, IReadOnlyList<ISessionControl> controls, bool afterFocus = false)
+        {
+            if (bounds.IsEmpty || controls.Count(c=>c.Role=="Button") is <1 or >6) return null;
+            try
+            {
+                using var buffer = new MemoryStream(jpeg,false);
+                var image = System.Windows.Media.Imaging.BitmapFrame.Create(buffer,
+                    System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat,
+                    System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+                int width = image.PixelWidth, height = image.PixelHeight;
+                using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(
+                    System.Security.Cryptography.HashAlgorithmName.SHA256);
+                foreach (var button in controls.Where(c=>c.Role=="Button"))
+                {
+                    var frame = button.Frame;
+                    int left = (int)Math.Floor((frame.MinX-bounds.MinX)*width/bounds.Width);
+                    int top = (int)Math.Floor((frame.MinY-bounds.MinY)*height/bounds.Height);
+                    int right = (int)Math.Ceiling((frame.MaxX-bounds.MinX)*width/bounds.Width);
+                    int bottom = (int)Math.Ceiling((frame.MaxY-bounds.MinY)*height/bounds.Height);
+                    if (frame.IsEmpty || left<0 || top<0 || right>width || bottom>height) return null;
+                    // Review may move the focus ring. Only the additional post-review
+                    // check compares the interior, beyond JPEG blocks touching the rim.
+                    // Cache lookup always requires the complete untrimmed button.
+                    if (afterFocus && right-left>=96 && bottom-top>=96)
+                    {
+                        // Leave two pixels for the JPEG chroma interpolation at a block boundary.
+                        left = ((left+3+15)/16)*16+2;
+                        top = ((top+3+15)/16)*16+2;
+                        right = ((right-3)/16)*16-2;
+                        bottom = ((bottom-3)/16)*16-2;
+                    }
+                    var rect = new System.Windows.Int32Rect(left,top,right-left,bottom-top);
+                    int stride = checked((image.Format.BitsPerPixel*rect.Width+7)/8);
+                    var pixels = new byte[checked(stride*rect.Height)];
+                    image.CopyPixels(rect,pixels,stride,0);
+                    foreach (double component in new[] { frame.X,frame.Y,frame.Width,frame.Height })
+                        hash.AppendData(BitConverter.GetBytes(component));
+                    hash.AppendData(pixels);
+                }
+                return Convert.ToHexString(hash.GetHashAndReset());
+            }
+            catch (Exception) { return null; } // No reuse unless every crop is available.
+        }
+
         public bool Unchanged(Desktop display) => Forms.Screen.AllScreens.Any(screen => screen.Bounds == display.Screen);
         public void ReleaseBar(Airglide.Worker worker) => For(worker).desktop.ReleaseBar();
         public void SetBarVisible(Airglide.Worker worker, bool visible) => For(worker).SetBarVisible(visible);

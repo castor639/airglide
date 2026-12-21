@@ -15,6 +15,41 @@ Extract the whole ZIP to a writable folder and run **Airglide.exe**. The unsigne
 - Several agents can plan and show guidance at once. Their visual pointers move independently. Windows has one physical cursor, so approved input and desktop changes run one at a time. Agents also share the movie timeline and a single microphone.
 - The speaker button toggles spoken replies independently of listening. Go to **Models and voice → Voice** to save an ElevenLabs key, load or enter a voice ID, choose a model and preview it. When enabled, Airglide sends final replies to ElevenLabs. Recognition discards input during playback and briefly afterward to reduce feedback.
 
+## Experimental live voice on Windows
+
+The default speech path is unchanged. The following options are available when building this branch from source.
+
+| Option | What changes |
+|---|---|
+| `--fast-loop` | Streams the model's response, uses a recent frame and checks for a settled screen after native actions. A complete, validated decision is required before input. |
+| `--terra-live` | Enables the fast loop, streams detected speech to OpenAI for transcription and keeps the latest display frame locally while listening. |
+| `--terra-preview` | With live mode, starts describing one to six visible buttons as speech begins. The app waits for the final transcript, checks the current screen and follows normal review before pressing a button. |
+| `--terra-reuse` | With live preview, reuses recent button descriptions when the profile, window, display, controls and rendered button images match. Up to four sets are eligible for 45 seconds during the same listening session. Each action is reviewed independently. |
+
+Select **OpenAI compatible** with the standard OpenAI Chat Completions endpoint, model `gpt-6.1-terra`, screen context and desktop control. Configure the key in **Models and voice**. Exit the existing tray app, start the build with the desired flags and select **Listen**.
+
+~~~powershell
+.\Airglide.exe --terra-live --terra-preview --terra-reuse
+~~~
+
+Try “Choose the blue button” in a window with a single matching button. Preview handles short English requests for one color or icon. Other instructions can use the regular planner. If you interrupt a request, the app may stop and ask you to repeat it. A short pause or background noise can also interrupt a turn. Restart without the flags to return to the standard speech path.
+
+**Privacy and cost.** Live mode sends speech, including a short lead-in, to OpenAI's `gpt-live-transcribe`. The app samples the screen locally and sends individual images and UI context for visual requests. Preview can send an image as soon as it detects speech, even if you later cancel or the request turns out to be unrelated to the screen. Close sensitive content before listening. Both transcription and vision can incur charges. Use the square stop control to end listening.
+
+### What we measured
+
+One Windows Server 2022 run per build used identical synthesized audio, four short button commands, eight visible trials and four delayed trials. A separate app changed the colors of two native buttons. The test program cropped images to the test area, approved the test controls and timed the first native click from the end of speech. Each of the following builds clicked all 12 targets correctly.
+
+| Build | Median | Mean |
+|---|---:|---:|
+| Original | 3.55 s | 3.78 s |
+| Fast loop | 3.36 s | 3.40 s |
+| Continuous audio and local capture | 3.22 s | 3.49 s |
+| Live preview | 1.24 s | 1.86 s |
+| Live preview with reuse | 1.19 s | 1.43 s |
+
+On this small, repeated task, preview with reuse reduced median latency by 66.6% and mean latency by 62.0%. Eight trials reused descriptions. A new delayed appearance took 1.79 s to click, while three repeat appearances took 0.33–0.34 s. During a separate spoken correction the original followed the corrected instruction and live mode stopped without clicking. Earlier tuning runs missed targets during repaint and focus changes. These figures exclude human approval time and do not predict speed in other apps or with a physical microphone.
+
 ## Try it offline
 
 Try “calculate 84 * 36”, “what is 84 times 36”, “open Calculator and add 2 and 2”, “write a note saying Hello”, “make a bar chart with Live 2, Fixture 44, Partial 20”, “make it a pie chart” or “make it a donut chart” after a chart, and “show my files”. A new bar, pie or donut chart is drawn offline when the request names each label and its number. Other requests, such as a summary, go to the selected model. Charts, calculations, live diagrams and clocks use native Airglide windows, and a diagram or clock changes in its window as you add to it or edit it. Notepad opens UTF-8 documents. Find PNG and text revisions in a new Airglide folder under your home Downloads directory. “Show my files” selects the newest file Airglide saved in File Explorer, and “show my charts”, “show my diagrams”, “show my clocks”, “show my drafts”, “show my movies”, “show my notes” or “show that file” the newest of one kind. Use “switch to Notepad” to restore an existing window. Offline and Windows tools profiles recognize exact launch requests for Notepad, File Explorer, Calculator, Paint, Chrome, Edge and VS Code when installed.

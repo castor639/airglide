@@ -56,6 +56,7 @@ interface ISessionDesktop
     bool CanControl { get; }
     /// Airglide may read the screen (Screen Capture).
     bool CanCapture { get; }
+    string? ButtonImageKey(byte[] jpeg, CGRect bounds, IReadOnlyList<ISessionControl> controls, bool afterFocus = false) => null;
     /// The display a worker works on: the one its bar is on.
     Desktop Display(Worker worker);
     /// What is in front and which windows are visible on a display, read now.
@@ -113,7 +114,7 @@ interface ISessionDesktop
 /// Owns the request pipeline and everything the assistants share: the team, the status,
 /// listening, the pending review, the models, the rules and the one input lane. The bar
 /// windows only draw it.
-sealed class Session
+sealed partial class Session
 {
     WorkerCoordinator team = new();
     Worker Standby => team.Standby;
@@ -159,6 +160,39 @@ sealed class Session
     public bool Synthesizing => narration.Synthesizing;
     public Action OpenVoice = () => { };
     public Preferences Models { get; }
+    public bool FastLoop { get; init; }
+    public ITerraFeed? Terra { get; init; }
+
+    async Task ListenTerra(CancellationToken token)
+    {
+        try
+        {
+            var profile = Settings;
+            if (!TerraLoop.Eligible(profile) || !Desktop.CanCapture)
+                throw new UserIssue("Choose GPT-6.1 Terra at OpenAI with screen context enabled.");
+            await Terra!.Listen(this, profile!, text =>
+            {
+                if (token.IsCancellationRequested || !Listening || Speaking) return;
+                if (TerraLoop.Interrupted(text))
+                {
+                    Stop();
+                    Status = "Stopped. Please repeat the intended action.";
+                    return;
+                }
+                if (!Running && Pending == null) VoiceCommand(text);
+                else Status = "Finish or stop the current action first.";
+            }, UpdateLevel, token);
+            if (!token.IsCancellationRequested) StopVoice();
+        }
+        catch (Exception e)
+        {
+            if (!token.IsCancellationRequested)
+            {
+                Stop();
+                Status = e is UserIssue ? e.Message : "Terra live connection failed. Listening stopped.";
+            }
+        }
+    }
     Profile? launchSettings;
     public Profile? LaunchSettings
     {
@@ -499,6 +533,13 @@ sealed class Session
         Listening = true;
         ListenForSounds();
         Fold();
+        if (Terra != null)
+        {
+            localModel = null;
+            var stream = voiceTask = new CancellationTokenSource();
+            _ = ListenTerra(stream.Token);
+            return;
+        }
         localModel = SpeechModel();
         Timing?.MicOn(localModel);
         if (localModel is { } model)
@@ -727,6 +768,8 @@ sealed class Session
 
     public void StopVoice()
     {
+        CancelPreview();
+        descriptions.Clear();
         voiceTurn = Guid.NewGuid();
         sounds.Stop();
         endpoint.Reset();
@@ -753,6 +796,7 @@ sealed class Session
     public void Submit(string input, bool spoken = false)
     {
         if (string.IsNullOrWhiteSpace(input)) return;
+        if (!spoken && Listening && Terra != null) StopVoice();
         using var timed = Timing?.Submit(input, spoken);
         // The words of a spoken request stay on the bar with its outcome. A typed request shows none.
         Requests++;
@@ -977,6 +1021,10 @@ sealed class Session
             }
         }
         var config = Settings;
+        bool terraClick = spoken && !fromQueue && sourceRule == null && Terra != null && Listening &&
+            !secondary && TerraLoop.Eligible(config) && config!.Control && Desktop.CanControl &&
+            (PreviewButtons ? ButtonPreview.Descriptor(prompt) != null : TerraLoop.Selection(prompt));
+        var liveCancellation = terraClick ? voiceTask!.Token : default;
         var direct = preview ? null : Tools.Direct(prompt);
         bool local = config == null || config.Kind == Profile.Tools;
         bool nativeActions = local || config!.UsesScreen && config.AllowActions;
@@ -1132,6 +1180,11 @@ sealed class Session
                 {
                     worker.Progress = "Working on other screen";
                     step = Done(await Desktop.OnSide(prompt, last, config, side)(worker, token));
+                }
+                else if (terraClick)
+                {
+                    using var live = CancellationTokenSource.CreateLinkedTokenSource(token, liveCancellation);
+                    step = await RunVision(worker, config!, display, last, live.Token, true);
                 }
                 else if (preview) step = Done(await Preview(worker, token));
                 else if (tool is ConversationTool.Translation)
@@ -1987,7 +2040,7 @@ sealed class Session
         }
     }
 
-    async Task<Step> RunVision(Worker worker, Profile config, Desktop display, Reply? last, CancellationToken token)
+    async Task<Step> RunVision(Worker worker, Profile config, Desktop display, Reply? last, CancellationToken token, bool terraClick = false)
     {
         var capabilities = PlannerCapabilities.From(config, Desktop.CanCapture, Desktop.CanControl);
         var decision = IntentPlanner.Plan(worker.Title, worker.Plan, capabilities, lastReply: last?.Text);
@@ -2002,11 +2055,16 @@ sealed class Session
             case PlanDecision.RedirectAroundWait redirect: prompt = redirect.Redirect.AlternateGoal; break;
             case PlanDecision.DeferCancellation: throw new UserIssue("Stopped.");
         }
+        if (terraClick && (!capabilities.CanExecuteDesktopActions || !Desktop.CanCapture || Provider.TakesNoPictures(config) ||
+            worker.Plan.Mode == ExecutionMode.Guidance || worker.Plan.ReadOnlySourceLookup))
+            throw new UserIssue("Desktop actions are unavailable for this request.");
         string request = RuleStore.ModelRequest(prompt, Desktop.ActiveApp, worker.Id.ToString());
         if (!config.UsesScreen || !Desktop.CanCapture || Provider.TakesNoPictures(config))
             return await Unseen(worker, config, display, last, request, token);
         var effective = config with { Control = config.AllowActions && Desktop.CanControl };
         var vision = await Client(worker, effective, token);
+        vision.StreamActions = FastLoop && config.Kind == Profile.Chat;
+        vision.TerraSelection = terraClick;
         var steps = new List<Step>();
         var guardrail = new PlanLoopGuard();
         bool allowInput = effective.AllowActions;
@@ -2017,19 +2075,73 @@ sealed class Session
             var state = Desktop.Read(display);
             var scan = allowInput ? Desktop.Scan(state.Front, display, null, token)
                 : Task.FromResult<IReadOnlyList<ISessionControl>>(Array.Empty<ISessionControl>());
-            var image = await display.Screenshot(token);
+            async Task<(byte[] Jpeg, byte[] Pixels)> Frame()
+            {
+                if (!terraClick) return FastLoop ? await LiveActions.Latest(scan, display.Screenshot, token) : await display.Screenshot(token);
+                var found = await scan;
+                token.ThrowIfCancellationRequested();
+                if (PreviewButtons)
+                {
+                    // Accessibility may report a control before the compositor has painted
+                    // its siblings. Poll locally until a button exists, then sample after paint.
+                    if (!found.Any(c => c.Role == "Button"))
+                    {
+                        var waiting = Stopwatch.StartNew();
+                        do
+                        {
+                            await Sleep(65, token);
+                            if (waiting.ElapsedMilliseconds >= 2500) throw new UserIssue("No matching button appeared.");
+                            if (inputLane.Revision != revision || !Desktop.CanCapture || !Desktop.CanControl)
+                                throw new UserIssue("Desktop access changed.");
+                            scan = Desktop.Scan(state.Front, display, null, token);
+                            found = await scan;
+                        } while (!found.Any(c => c.Role == "Button"));
+                        await Sleep(65, token);
+                        scan = Desktop.Scan(state.Front, display, null, token);
+                        await scan;
+                    }
+                    // Never pair a new accessibility tree with an older frame.
+                    return await display.Screenshot(token);
+                }
+                return Terra!.Recent(display, revision) ?? await display.Screenshot(token);
+            }
+            var image = await Frame();
             var controls = await scan;
             token.ThrowIfCancellationRequested();
             if (revision != inputLane.Revision) continue;
             string context = state.Summary + Desktop.Context(controls, display.Bounds);
             Step proposed;
+            string? checkedButtons = null;
             bool retried;
             try
             {
-                (proposed, retried) = await Strictly(text => vision.Next(text, image.Jpeg, worker.Previous, steps, last, context, token),
+                if (terraClick)
+                {
+                    if (i >= 3) throw new UserIssue("No matching button appeared.");
+                    proposed = PreviewButtons && !controls.Any(c=>c.Role=="Button")
+                        ? new Step("done","wait")
+                        : await ResolvePreview(vision,request,state,display,revision,controls,image.Jpeg,image.Pixels,token)
+                            ?? await vision.Choose(request, context, image.Jpeg, token);
+                    if (PreviewButtons && ReuseDescriptions && proposed.Action == "click")
+                        checkedButtons = Desktop.ButtonImageKey(image.Jpeg,display.Bounds,controls,afterFocus:true);
+                    retried = false;
+                    if (proposed is { Action: "done", Message: "wait" })
+                    {
+                        var watch = Stopwatch.StartNew();
+                        while (watch.ElapsedMilliseconds < 2500)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (Terra!.Recent(display, revision) is { } latest && TerraLoop.Changed(image.Pixels, latest.Pixels)) break;
+                            await Sleep(40, token);
+                        }
+                        if (watch.ElapsedMilliseconds >= 2500) throw new UserIssue("No matching button appeared.");
+                        continue;
+                    }
+                }
+                else (proposed, retried) = await Strictly(text => vision.Next(text, image.Jpeg, worker.Previous, steps, last, context, token),
                     request, worker, false, true, token, steps.Count > 0, config);
             }
-            catch (UserIssue refused) when (refused.InnerException is PicturesRefused)
+            catch (UserIssue refused) when (!terraClick && refused.InnerException is PicturesRefused)
             {
                 // A model that takes no pictures is asked once more without one, and the person is told once.
                 try
@@ -2056,6 +2168,8 @@ sealed class Session
                 continue;
             }
             var control = Desktop.Target(proposed, controls, display.Bounds);
+            if (terraClick && proposed.Action == "click" && control?.Role != "Button")
+                throw new UserIssue("The selected element is not a live button.");
             var snapshot = new WorkspaceSnapshot(state.Front, state.FrontName, state.FrontBundle, pixels: image.Pixels);
             // Input the settings don't allow is shown as guidance, with the switch that allows it.
             bool held = proposed.Input && worker.Plan.Mode != ExecutionMode.Guidance && !capabilities.CanExecuteDesktopActions;
@@ -2093,7 +2207,9 @@ sealed class Session
                 }
                 if (!state.Matches(Desktop.Read(display), step, display.Bounds))
                     throw new UserIssue($"Couldn’t verify the target in {state.FrontName}. Bring the intended window forward.");
-                if (step.X != null) worker.Fly(step, display.Bounds.Size);
+                // Drawing a pointer over the label before verification can obscure it.
+                bool deferPointer = terraClick && PreviewButtons && control != null;
+                if (step.X != null && !deferPointer) worker.Fly(step, display.Bounds.Size);
                 await Confirm(step, worker, token, new StepOrigin(Chooser.Model, ReviewLine.NamesApp(worker.Title, state.FrontName,
                     state.FrontBundle), ModelSteps: true), control?.Name, control?.Frame, required: control == null && step.Action != "scroll");
                 var pace = ActionPace.Current;
@@ -2108,6 +2224,15 @@ sealed class Session
                     {
                         worker.ClearCursor();
                         throw new UserIssue("The target window changed. Try again.");
+                    }
+                    if (terraClick && control != null)
+                    {
+                        var current = PreviewButtons ? await display.Screenshot(token)
+                            : Terra!.Recent(display, revision) ?? await display.Screenshot(token);
+                        token.ThrowIfCancellationRequested();
+                        if (TerraLoop.TargetChanged(image.Pixels, current.Pixels, control.Frame, display.Bounds) ||
+                            checkedButtons != null && checkedButtons != Desktop.ButtonImageKey(current.Jpeg,display.Bounds,controls,afterFocus:true))
+                            throw new UserIssue("The button changed. Please repeat the request.");
                     }
                     Timing?.Action(worker.Id, step.Action);
                     if (control != null) await control.Press(state.Front, token);
@@ -2125,11 +2250,17 @@ sealed class Session
                 }
                 finally { Desktop.SetBarVisible(worker, true); }
                 if (control != null) inputLane.DidChangeDesktop(worker.Id);
+                if (step.X != null && deferPointer) worker.Fly(step, display.Bounds.Size);
                 steps.Add(step);
                 if (step.X != null) worker.ExpireCursor(0.8);
                 worker.Progress = "Checking result";
-                if (control != null) await Sleep((int)pace.ObservationDelay(step).TotalMilliseconds, token);
+                if (control != null && !terraClick)
+                {
+                    if (FastLoop) await LiveActions.AfterPress(pace, step, image.Pixels, display.Screenshot, Sleep, token);
+                    else await Sleep((int)pace.ObservationDelay(step).TotalMilliseconds, token);
+                }
             }, token);
+            if (terraClick && steps.Count > 0) return new Step("done", "Pressed " + control!.Name);
         }
         throw new UserIssue("Paused after ten actions. Send a new request to continue.");
     }
@@ -2183,6 +2314,7 @@ sealed class Session
     void GateMicrophone(bool gated)
     {
         if (!Listening) return;
+        if (Terra != null) { if (gated) StopVoice(); return; }
         bool local = localModel != null;
         if (gated)
         {

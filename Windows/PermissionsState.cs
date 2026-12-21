@@ -190,6 +190,11 @@ sealed partial class LivePermissionClient : PermissionClient
     public bool RequestScreenRecording() =>
         CanCapture(Forms.Screen.PrimaryScreen?.Bounds.Size ?? new Drawing.Size(8,8));
 
+    // A live frame needs only the capture or control gate. Use the same probes
+    // as Snapshot, without reopening audio, speech and hotkey checks per frame.
+    internal bool ControlAvailable() => InputDesktopOpen() && DesktopReach().reach;
+    internal static bool CaptureAvailable() => InputDesktopOpen() && CanCapture(new Drawing.Size(8,8));
+
     // Desktop control
 
     /// UI Automation must answer and the input desktop must be ours. Elevated apps are listed, not counted as a refusal,

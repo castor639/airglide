@@ -140,8 +140,21 @@ sealed partial class Provider
 
     async Task<(HttpResponseMessage, byte[])> Exchange(HttpRequestMessage request, CancellationToken token)
     {
-        var response = await session.SendAsync(request, token);
-        try { return (response, await response.Content.ReadAsByteArrayAsync(token)); }
+        bool streaming = request.Headers.Accept.Any(h => h.MediaType == "text/event-stream");
+        var response = await session.SendAsync(request, streaming ? HttpCompletionOption.ResponseHeadersRead :
+            HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false);
+        try
+        {
+            if (streaming && response.IsSuccessStatusCode &&
+                string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase))
+            {
+                var input = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+                return (response, await ReadActionStream(input, token).ConfigureAwait(false));
+            }
+            // A compatible server may ignore the streaming option and return ordinary JSON.
+            if (streaming) await response.Content.LoadIntoBufferAsync(16 * 1024 * 1024).WaitAsync(token).ConfigureAwait(false);
+            return (response, await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false));
+        }
         catch
         {
             response.Dispose();
@@ -398,6 +411,16 @@ sealed partial class Provider
             }
         }
         var request = new HttpRequestMessage(HttpMethod.Post, url);
+        if (StreamActions && Settings.Kind == Profile.Chat && jpeg.Length > 0)
+        {
+            body["stream"] = true;
+            if (TerraSelection)
+            {
+                body["reasoning_effort"] = "none";
+                body["max_completion_tokens"] = 64;
+            }
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        }
         Timings.Tag(request, jpeg.Length);
         foreach (var (field, value) in extra) request.Headers.TryAddWithoutValidation(field, value);
         if (key != "") request.Headers.TryAddWithoutValidation(auth, (bearer ? "Bearer " : "") + key);

@@ -133,7 +133,11 @@ sealed partial class Bar : Window, IDisposable
         {
             var sounds = new SoundMonitor();
             session = new Session(new Host(this),new Speech(sounds,new WindowsSpeechBackend(Recording)),prefs,sounds: sounds,
-                inputLane: Desktop.Lane,takeover: Desktop.Takeover) { LaunchSettings = launch, SpeechModel = Recording == null ? LocalSpeech.Model : () => null };
+                inputLane: Desktop.Lane,takeover: Desktop.Takeover) { FastLoop = Environment.GetCommandLineArgs().Any(a => a is "--fast-loop" or "--terra-live"),
+                    PreviewButtons = Environment.GetCommandLineArgs().Contains("--terra-preview"),
+                    ReuseDescriptions = Environment.GetCommandLineArgs().Contains("--terra-reuse"),
+                    Terra = Environment.GetCommandLineArgs().Contains("--terra-live") ? new TerraFeed() : null,
+                    LaunchSettings = launch, SpeechModel = Recording == null ? LocalSpeech.Model : () => null };
             StartupTimer.Mark("session built");
         }
         assistant = forked ?? session.Current;
