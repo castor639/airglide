@@ -1,0 +1,17 @@
+#!/bin/sh
+# PID 1 in the test VM. The initramfs mounted /proc, /sys and /dev.
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+/busybox uname -a
+/busybox grep PRETTY_NAME /etc/os-release
+/busybox ip link set lo up
+/busybox mkdir -p /tmp/.X11-unix
+/busybox chmod 1777 /tmp/.X11-unix
+/busybox tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id
+echo 'airglide:x:43150:43150:Airglide:/tmp:/bin/sh' >> /etc/passwd
+echo 'airglide:x:43150:' >> /etc/group
+if /busybox su -s /bin/sh -c 'sh /src/Linux/tests/run.sh' airglide; then
+    echo AIRGLIDE_VM_PASS
+else
+    echo AIRGLIDE_VM_FAIL
+fi
+/busybox reboot -f
