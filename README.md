@@ -3,7 +3,7 @@
 airglide is an open-source version of skydive, the desktop assistant chatgpt launched. you talk or type, and it answers on screen, or out loud if you turn on speak replies. it points at things on your screen and works in your apps. you pick the model: a cloud one, a local one or your own endpoint. many everyday requests need no model at all.
 
 it is a native mac app that lives in the menu bar, with windows and linux ports.
-
+# If you find this repo useful, please consider giving it a ⭐! It helps the project reach more people and gives me a better sense of how much interest there is in its continued development.
 site: [getairglide.pages.dev](https://getairglide.pages.dev)
 
 https://github.com/user-attachments/assets/db482a0a-c138-4742-be3a-e120964447fd
